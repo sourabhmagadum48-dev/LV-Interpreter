@@ -1,0 +1,13 @@
+# Python
+__pycache__/
+*.py[cod]
+
+# PyInstaller build output (attach the exe to a GitHub Release instead)
+build/
+dist/
+*.spec
+*.exe
+
+# Exporter output: it contains the code of the VIs you exported, so keep it out of the repo
+vi_export.json
+vi_summary.txt

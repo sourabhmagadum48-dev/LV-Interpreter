@@ -1,0 +1,10 @@
+# Normalize text files
+* text=auto
+
+# Windows batch files must keep CRLF line endings
+*.bat text eol=crlf
+
+# LabVIEW files are binary
+*.vi binary
+*.vim binary
+*.ctl binary
