@@ -14,7 +14,7 @@ if exist "logo.png" set "LOGO=--add-data logo.png;."
 
 %PY% -m PyInstaller --noconfirm --clean --onefile --windowed --name "VI_Exporter" ^
   %LOGO% --add-data "vendor\mermaid.min.js;vendor" --add-data "vendor\MERMAID_LICENSE.txt;vendor" ^
-  --add-data "vendor\fonts;vendor\fonts" ^
+  --add-data "vendor\fonts;vendor\fonts" --add-data "assets;assets" --icon "assets\icon.ico" ^
   --hidden-import win32com.client --hidden-import pythoncom --hidden-import vi_docs VI_Exporter.py || goto :fail
 
 copy /y "dist\VI_Exporter.exe" "VI_Exporter.exe" >nul

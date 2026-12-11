@@ -910,10 +910,10 @@ CSS = r"""
 @font-face{font-family:'IBM Plex Mono';src:url(fonts/IBMPlexMono-Medium.ttf) format('truetype');font-weight:500}
 :root{--ground:#0D2742;--panel:#0A2036;--panel2:rgba(8,26,45,.85);--bar:#081A2D;--border:#3A6286;--inner:#2B4D6E;
 --ink:#8EC3EA;--text:#E8F1FA;--muted:#A9BFD6;--sel:#5FD0F2;--selfill:#183F66;--box:#10304F;--amber:#F2B544;--amberink:#0D2742;
---gmaj:rgba(150,200,240,.07);--gmin:rgba(150,200,240,.03)}
+--gmaj:rgba(150,200,240,.07);--gmin:rgba(150,200,240,.03);--stamp:#8EC3EA;--stamptext:#E8F1FA}
 html.paper{--ground:#F3EFE4;--panel:#FBF8F1;--panel2:rgba(251,248,241,.92);--bar:#E6E0D0;--border:#8A9BB0;--inner:#B9C3CF;
 --ink:#1F4E79;--text:#1B2838;--muted:#56657A;--sel:#1F6FB2;--selfill:#DCE8F4;--box:#FFFFFF;--amber:#B8741A;--amberink:#FFFFFF;
---gmaj:rgba(31,78,121,.08);--gmin:rgba(31,78,121,.035)}
+--gmaj:rgba(31,78,121,.08);--gmin:rgba(31,78,121,.035);--stamp:#1F4F7A;--stamptext:#13314F}
 *{box-sizing:border-box}
 body{margin:0;color:var(--text);font:14px/1.55 'IBM Plex Sans','Segoe UI',sans-serif;background-color:var(--ground);
 background-image:linear-gradient(var(--gmaj) 1px,transparent 1px),linear-gradient(90deg,var(--gmaj) 1px,transparent 1px),
@@ -968,8 +968,10 @@ details>summary{cursor:pointer;color:var(--sel);margin:8px 0;font-family:'IBM Pl
 .list a{display:inline-block;border:1px solid var(--ink);background:var(--box);color:var(--text);padding:4px 10px;margin:0 6px 6px 0;font-size:13px;cursor:pointer}
 .list a:hover,.list a.on{border-color:var(--sel);background:var(--selfill);text-decoration:none}
 #case-panel h3{margin-top:0}#case-panel ol{padding-left:20px;margin:6px 0}
-.tb{display:grid;grid-template-columns:2fr 2fr 1fr 1fr 1fr 1fr;border:1px solid var(--border);margin-top:30px;font-size:11px;background:var(--panel2)}
+.tb{display:grid;grid-template-columns:62px 2fr 2fr 1fr 1fr 1fr 1fr;border:1px solid var(--border);margin-top:30px;font-size:11px;background:var(--panel2)}
 .tb div{border-right:1px solid var(--inner);padding:5px 8px}.tb div:last-child{border-right:0}
+.tb .tbstamp{padding:3px;display:flex;align-items:center;justify-content:center}.tb .stamp{width:52px;height:52px}
+#top .logo{display:block}
 .tb small{display:block;color:var(--muted);letter-spacing:.12em;font-size:9px}
 .filters label{margin-right:14px;font-family:'IBM Plex Mono',monospace;font-size:12px}
 .legend{font-size:12px}.legend span{display:inline-block;width:26px;height:0;border-top:1.5px solid var(--ink);vertical-align:middle;margin-right:6px}
@@ -1049,6 +1051,26 @@ def crumb(*parts):
     return '<div class="crumb">' + " &gt; ".join(bits + [esc(parts[-1][0])]) + "</div>"
 
 
+STAMP_SVG = ('<svg class="stamp" viewBox="0 0 200 200" fill="none" aria-label="Built by Mad G">'
+             '<defs><path id="stampring" d="M100 100m-70 0a70 70 0 1 1 140 0a70 70 0 1 1 -140 0"/></defs>'
+             '<circle cx="100" cy="100" r="92" style="stroke:var(--stamp)" stroke-width="3"/>'
+             '<circle cx="100" cy="100" r="56" style="stroke:var(--stamp)" stroke-width="1.5"/>'
+             '<text font-family="IBM Plex Mono,Consolas,monospace" font-size="14" style="fill:var(--stamp)" '
+             'textLength="436" lengthAdjust="spacing"><textPath href="#stampring">BUILT BY · MAD G · LABVIEW TOOLS · '
+             'EST 2026 ·</textPath></text><text x="100" y="114" text-anchor="middle" font-family="IBM Plex Sans Condensed,'
+             'sans-serif" font-weight="600" font-size="42" letter-spacing="2" style="fill:var(--stamptext)">MG</text>'
+             '<path d="M76 126h48" stroke="#F2B544" stroke-width="3"/></svg>')
+
+
+def asset_file(name):
+    """A file from assets/ next to this module, the app or inside the exe."""
+    for d in (os.path.dirname(os.path.abspath(__file__)), V.app_dir(), getattr(sys, "_MEIPASS", "")):
+        p = os.path.join(d, "assets", name)
+        if d and os.path.isfile(p):
+            return p
+    return ""
+
+
 def write_html(doc, folder):
     sh = Sheets(doc)
     project = os.path.splitext(doc.name[doc.roots[0]])[0] if doc.roots else "VI"
@@ -1068,8 +1090,9 @@ def write_html(doc, folder):
     total = len(pages)
     body = []
     for n, (pid, title, tbtitle, html) in enumerate(pages, 1):
-        tb = (f'<div class="tb"><div><small>PROJECT</small>{esc(project)}</div><div><small>TITLE</small>{esc(tbtitle)}</div>'
-              f'<div><small>DRAWN BY</small>{esc(V.AUTHOR)}</div><div><small>REV</small>{esc(V.VERSION.rsplit(".", 1)[0])}</div>'
+        stamp = STAMP_SVG.replace("stampring", f"stampring{n}")       # one id per sheet: hidden sheets keep theirs
+        tb = (f'<div class="tb"><div class="tbstamp">{stamp}</div><div><small>PROJECT</small>{esc(project)}</div>'
+              f'<div><small>TITLE</small>{esc(tbtitle)}</div><div><small>BUILT BY</small>{esc(V.AUTHOR)}</div><div><small>REV</small>{esc(V.VERSION.rsplit(".", 1)[0])}</div>'
               f'<div><small>SHEET</small>{n} / {total}</div><div><small>DATE</small>{date}</div></div>')
         if 'class="crumb"' not in html[:600]:                # reference pages: add a breadcrumb
             j = html.find(">") + 1
@@ -1085,10 +1108,10 @@ def write_html(doc, folder):
             '<div class="grp">ALL VIS</div>']
     nav += [f'<a class="vi" href="#{doc.page[k]}">{esc(doc.name[k])}</a>' for k in sorted(doc.keys, key=lambda k: doc.name[k].lower())]
     out = f"""<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><title>{esc(project)} · design notes</title>
-<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="viewport" content="width=device-width,initial-scale=1"><link rel="icon" href="icon.png">
 <script>if(localStorage.getItem('vidocs-theme')==='paper')document.documentElement.classList.add('paper');</script>
 <style>{CSS}</style><script src="{MERMAID}"></script></head><body>
-<header id="top"><div class="mark"></div><div class="word">VI EXPORTER</div><div class="proj">{esc(project)} · {esc(doc.data.get('app', ''))}</div>
+<header id="top"><img class="logo" src="icon.png" alt="" width="24" height="24"><div class="word">VI EXPORTER</div><div class="proj">{esc(project)} · {esc(doc.data.get('app', ''))}</div>
 <input id="q" placeholder="filter VIs · Enter searches every sheet"><button id="theme">dark / paper</button></header>
 <nav id="side">{''.join(nav)}</nav><main id="main">{''.join(body)}</main>
 <script>const CASES={json.dumps(cases)};</script><script>{JS}</script></body></html>"""
@@ -1104,6 +1127,8 @@ def write_html(doc, folder):
         src = vendor_file(name)
         if src:
             shutil.copyfile(src, os.path.join(folder, "fonts", name))
+    if asset_file("icon_64.png"):
+        shutil.copyfile(asset_file("icon_64.png"), os.path.join(folder, "icon.png"))
     return path
 
 

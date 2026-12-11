@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 200 200" fill="none">
+  <defs><path id="ring-dark" d="M100 100m-70 0a70 70 0 1 1 140 0a70 70 0 1 1 -140 0"/></defs>
+  <circle cx="100" cy="100" r="92" stroke="#8EC3EA" stroke-width="3"/>
+  <circle cx="100" cy="100" r="56" stroke="#8EC3EA" stroke-width="1.5"/>
+  <text font-family="IBM Plex Mono, Consolas, monospace" font-size="14" fill="#8EC3EA" textLength="436" lengthAdjust="spacing"><textPath href="#ring-dark">BUILT BY · MAD G · LABVIEW TOOLS · EST 2026 ·</textPath></text>
+  <text x="100" y="114" text-anchor="middle" font-family="IBM Plex Sans Condensed, Segoe UI, sans-serif" font-weight="600" font-size="42" letter-spacing="2" fill="#E8F1FA">MG</text>
+  <path d="M76 126h48" stroke="#F2B544" stroke-width="3"/>
+</svg>

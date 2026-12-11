@@ -1,3 +1,5 @@
+<p align="center"><img src="assets/icon_128.png" width="96" alt="VI Exporter icon">&nbsp;&nbsp;&nbsp;<img src="assets/stamp_paper_256.png" width="110" alt="Built by Mad G"></p>
+
 # LV-Interpreter
 
 **VI Exporter v3.2** turns LabVIEW block diagrams into readable text and documentation. Built by Mad G.
@@ -175,7 +177,7 @@ Double-click `VI_Exporter.exe` or `Run_VI_Exporter.bat`. The window uses a dark 
 | REVIEW | **Checks** | Every WARN, CHECK and INFO in a table, filtered by severity, VI or text, with a suggested fix. Double-click to open the VI. |
 | | **Export documentation** | Build the documentation (F7), open it in the browser, open the Markdown copy or the folder. |
 
-The top bar has the File, Run, View and Help menus and shows the current target. A title block (drawn by, revision, sheet, date) sits at the bottom of the side panel. Settings, recent targets and the theme are remembered in `%USERPROFILE%\.vi_exporter.json`.
+The top bar has the File, Run, View and Help menus and shows the current target. A title block (built by, revision, sheet, date) sits at the bottom of the side panel. Settings, recent targets and the theme are remembered in `%USERPROFILE%\.vi_exporter.json`.
 
 **File > Save JSON + text...** (Ctrl+S) writes:
 - `vi_summary.txt`: a short primer, the overview (with the communication map and gRPC map), then every VI's outline. Use this one for a review.
@@ -349,6 +351,7 @@ If the grpc-labview VIs live in vi.lib or user.lib, the calls to them are still 
 | `VI_Exporter.py` | the app: window, command line, outline, checks, communication map, `.proto` parser and gRPC map |
 | `vi_docs.py` | documentation generator (`vi_export.json` → interactive HTML + Markdown) |
 | `vendor/mermaid.min.js` | Mermaid diagram library (MIT, `vendor/MERMAID_LICENSE.txt`) used offline by the documentation |
+| `assets/` | the app icon (`icon.svg`, `icon.ico`, PNGs from 16 to 256 px) and the Built by Mad G stamp (`stamp_dark.svg`, `stamp_paper.svg` and PNGs) |
 | `vendor/fonts/` | IBM Plex fonts (OFL, `IBM_PLEX_OFL.txt`) for the documentation and the window |
 | `docs/images/` | screenshots of a made-up example project |
 | `VD_Objects.vi` | LabVIEW helper: every object on a block diagram |
@@ -380,6 +383,7 @@ Windows Smart App Control, or a company application-control policy, may block a 
 - New:
   - documentation generator (`vi_docs.py`): an interactive offline HTML site and Markdown with overview, architecture, flow and logic diagrams, VI reference pages and issues with fixes; built from the window, with `--docs`, or from an existing `vi_export.json`;
   - blueprint design for the window and the documentation (dark by default, paper as the alternative), IBM Plex fonts, title blocks;
+  - an app icon (exe, window, taskbar, documentation) and the Built by Mad G stamp (window, About box, every sheet's title block, README);
   - documentation you can drill into: project home → system map → inside a loop → one step's logic, then the detailed reference pages;
   - window with a side panel (Home, Run an export, System map, Loops, Messages and queues, All VIs, gRPC, Checks, Export documentation), a home page with a New export panel, a loop table, a checks table with filters and suggested fixes, coloured outline with Find, recent targets, and opening an existing export without LabVIEW.
 - Fixed: documentation for exports with VIs on several drives (for example with NI library VIs included).

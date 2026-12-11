@@ -3536,9 +3536,11 @@ def gui():
                     w.bind("<Button-1>", lambda e, k=key: self.nb.select(k))
                     self.nav[key] = w
             self.tblock = tk.Frame(self.side)
+            self.stamp_lbl = tk.Label(self.side, borderwidth=0)
+            self.stamp_lbl.pack(side="bottom", pady=(6, 0))
             self.tblock.pack(side="bottom", fill="x", padx=10, pady=12)
             self.tb_cells = []
-            for i, (lab_, val) in enumerate((("DRAWN BY", AUTHOR), ("REV", VERSION.rsplit(".", 1)[0]),
+            for i, (lab_, val) in enumerate((("BUILT BY", AUTHOR), ("REV", VERSION.rsplit(".", 1)[0]),
                                              ("SHEET", "1 / 9"), ("DATE", __import__("datetime").date.today().isoformat()))):
                 cell = tk.Frame(self.tblock, highlightthickness=1)
                 cell.grid(row=i // 2, column=i % 2, sticky="nsew")
@@ -3569,15 +3571,28 @@ def gui():
             if key in keys:
                 self.tb_cells[2][2].configure(text=f"{keys.index(key) + 1} / {len(keys)}")
 
+        def _img(self, name):
+            """A bundled PNG from assets/ (kept so Tk does not drop it), or None."""
+            cache = self.__dict__.setdefault("_imgs", {})
+            if name not in cache:
+                p = resource(os.path.join("assets", name))
+                try:
+                    cache[name] = tk.PhotoImage(file=p) if p else None
+                except tk.TclError:
+                    cache[name] = None
+            return cache[name]
+
         def _draw_mark(self):
             c = THEMES[self.theme]
             m = self.mark
             m.delete("all")
             m.configure(background=c["head"])
-            m.create_rectangle(2, 2, 24, 24, outline=c["ink"], width=1.5)
-            m.create_line(6, 13, 20, 13, fill=c["ink"], width=1.5)
-            m.create_line(13, 6, 13, 20, fill=c["ink"], width=1.5)
-            m.create_rectangle(10, 10, 16, 16, outline=c["ink"], width=1)
+            icon = self._img("icon_24.png")
+            if icon:
+                m.create_image(13, 13, image=icon)
+            stamp = self._img(f"stamp_{self.theme}_64.png")
+            if stamp:
+                self.stamp_lbl.configure(image=stamp, background=c["side"])
 
         def _panel(self, parent, title):
             """A bordered drawing panel with a small mono heading; returns its inner frame."""
@@ -4392,10 +4407,24 @@ def gui():
                 messagebox.showinfo(APP, "Build the documentation first.")
 
         def _about(self):
-            messagebox.showinfo(f"About {APP}", f"{APP}\n{CREDIT}  |  v{VERSION}\n\n"
-                                "Reads LabVIEW VI hierarchies through LabVIEW's VI Scripting and turns them into "
-                                "readable outlines, checks, a communication map, a gRPC map and documentation.\n\n"
-                                "Diagrams in the documentation use Mermaid (MIT licence), bundled for offline use.")
+            c = THEMES[self.theme]
+            w = tk.Toplevel(self, background=c["panel"], padx=28, pady=22)
+            w.title(f"About {APP}")
+            w.resizable(False, False)
+            w.transient(self)
+            stamp = self._img(f"stamp_{self.theme}_128.png")
+            if stamp:
+                tk.Label(w, image=stamp, background=c["panel"]).pack()
+            for text, font, fg in ((APP.upper(), (self.f_cond, 18, "bold"), c["text"]),
+                                   (f"{CREDIT}  |  v{VERSION}", (self.f_mono, 10), c["ink"]),
+                                   ("Reads LabVIEW VI hierarchies through VI Scripting and turns them into readable "
+                                    "outlines, checks, a communication map, a gRPC map and design notes.", (self.f_sans, 10), c["text"]),
+                                   ("Diagrams: Mermaid (MIT). Fonts: IBM Plex (OFL). Both bundled for offline use.",
+                                    (self.f_mono, 8), c["muted"])):
+                tk.Label(w, text=text, font=font, foreground=fg, background=c["panel"], wraplength=380,
+                         justify="center").pack(pady=(8, 0))
+            ttk.Button(w, text="Close", command=w.destroy).pack(pady=(16, 0))
+            w.grab_set()
 
         def _close(self):
             self._remember()
@@ -4407,7 +4436,23 @@ def gui():
             ctypes.windll.shcore.SetProcessDpiAwareness(1)
         except Exception:
             pass
-    App().mainloop()
+    if sys.platform == "win32":
+        try:
+            import ctypes
+            ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("MadG.VIExporter")   # own taskbar icon
+        except Exception:
+            pass
+    app = App()
+    ico = resource(os.path.join("assets", "icon.ico"))
+    try:
+        if ico:
+            app.iconbitmap(default=ico)
+        big = [app._img(f"icon_{n}.png") for n in (256, 64, 32, 16)]
+        if all(big):
+            app.iconphoto(True, *big)
+    except tk.TclError:
+        pass
+    app.mainloop()
 
 
 def headless(target, out, proto="", docs=False):
