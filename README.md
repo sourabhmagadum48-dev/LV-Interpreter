@@ -144,9 +144,9 @@ CHECKS
 ```
 
 ## Requirements
-- **Windows** with **LabVIEW**. Tested with LabVIEW 2026 Q3 (64-bit).
-  - `VD_Objects.vi` and `VD_Wires.vi` are saved in LabVIEW 2026 Q3, so they open only in that version or newer.
-  - For an older LabVIEW, open them in 2026 and use *File > Save for Previous Version*, or rebuild them from [docs/DESIGN.md](docs/DESIGN.md).
+- **Windows** with **LabVIEW 2020 or newer** (64-bit). Tested with LabVIEW 2026 Q3.
+  - `VD_Objects.vi` and `VD_Wires.vi` are saved for LabVIEW 2020, so they open in 2020 and every newer version.
+  - If you edit them in a newer LabVIEW, save them back with *File > Save for Previous Version* (2020), or older LabVIEW versions show error 1125.
 - **Python 3.10 or newer** from python.org, which includes Tkinter. Tested with Python 3.12.
 - **pywin32.** `Run_VI_Exporter.bat` installs it on the first run.
 
@@ -169,7 +169,7 @@ Double-click `VI_Exporter.exe` or `Run_VI_Exporter.bat`. The window uses a dark 
 |---|---|---|
 | PROJECT | **Home** | The project's figures (VIs, loops running in parallel, messages and queues, checks to look at), **how it works, in five lines**, the issues worth a look, and the **New export** panel: top VI or folder, optional `.proto`, where to save, *Skip NI library VIs*, *Build docs after export*, and **RUN EXPORT**. |
 | | **Run an export** | All settings (including the helper VI folder and recent targets) and the progress log. **Open existing export...** (Ctrl+O) loads a `vi_export.json` from an earlier run; this needs no LabVIEW. |
-| UNDERSTAND | **System map** | Every parallel loop in plain words, what it sends to whom, and a button that opens the drawing in the browser. |
+| UNDERSTAND | **System map** | The system map drawn in the window: one box per loop, labelled arrows for queues and events. Click a loop to open its sheet; drag to move the drawing. |
 | | **Loops** | The loops in a table; double-click one to open its sheet (the messages it handles and what each one does). |
 | | **Messages and queues** | The communication map. |
 | | **All VIs** | The subVI hierarchy and each VI's outline, coloured, with Find. |
@@ -198,7 +198,9 @@ This prints the overview and every outline, and saves both files to the output f
 
 
 ## Documentation
-`vi_docs.py` turns `vi_export.json` into design notes for people who need to understand the code. It writes `index.html`, `mermaid.min.js`, a `fonts` folder and `docs.md` to a folder. Open `index.html` in any browser; it works offline and sends nothing anywhere.
+`vi_docs.py` turns `vi_export.json` into design notes for people who need to understand the code. It writes `index.html` (with the diagram library inside it), `icon.png`, a `fonts` folder and `docs.md` to a folder. Open `index.html` in any browser; it works offline and sends nothing anywhere.
+
+Every diagram is also drawn in advance as a plain picture. If the browser cannot run the diagram library (scripts blocked by a company policy, an old browser, or one diagram it rejects), that picture is shown instead, so a diagram never appears as code. Add `?static` to the address to see only the plain pictures; with scripts switched off, all sheets are shown one after another.
 
 The notes are drawn like an engineering drawing set: a dark blueprint sheet by default (or drawing paper for printing), each sheet with a breadcrumb and a title block. You start simple and click to go deeper:
 
@@ -379,6 +381,12 @@ Windows Smart App Control, or a company application-control policy, may block a 
 - Very large VIs make wide logic diagrams. Up to 14 frames per structure and 4 nesting levels are drawn; the full outline is on the same page.
 
 ## Version history
+**3.2.1** (December 2026)
+- Fixed:
+  - diagrams showed as code on some PCs: the diagram library is now inside `index.html`, each diagram is drawn on its own, and a plain picture drawn in Python is shown whenever the library cannot run;
+  - blurry taskbar icon: hand-drawn, pixel-sharp icon sizes from 16 to 48 px (16, 20, 24, 32, 40, 48, 64, 256 in the .ico), the window uses all of them, and the app is DPI-aware so it stays sharp at 125 % and 150 %.
+- New: the window's System map page draws the map (click a loop to open its sheet).
+
 **3.2.0** (December 2026)
 - New:
   - documentation generator (`vi_docs.py`): an interactive offline HTML site and Markdown with overview, architecture, flow and logic diagrams, VI reference pages and issues with fixes; built from the window, with `--docs`, or from an existing `vi_export.json`;

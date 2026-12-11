@@ -18,6 +18,7 @@ Diagrams are Mermaid (MIT licence, bundled in vendor/, no internet needed).
 
   python vi_docs.py <vi_export.json> <output folder>
 """
+import base64
 import html
 import json
 import ntpath
@@ -901,6 +902,251 @@ class Sheets:
         return "\n".join(L) if len(L) > 1 else "", cases, operator, never
 
 
+# ---------------------------------------------------------------- static drawings (no JavaScript)
+# The diagrams are written as Mermaid text. The same text is also laid out here in Python and drawn as
+# a plain SVG, shown when Mermaid cannot run (blocked script, old browser, a diagram it rejects), and by
+# the desktop app's system map. Only the subset of Mermaid these generators write is understood.
+_SHAPES = (("([", "])", "pill"), ("[[", "]]", "ext"), ("[(", ")]", "ext"), ("((", "))", "dot"), ("{{", "}}", "hex"),
+           ("[/", "/]", "box"), ("[", "]", "box"), ("(", ")", "pill"), ("{", "}", "dec"))
+_ARROW = re.compile(r'\s*(-\.->|-->)\s*(?:\|"((?:[^"]|#quot;)*)"\|\s*)?')
+
+
+def _plain(label):
+    """Mermaid label markup -> lines of plain text."""
+    t = re.sub(r"<br\s*/?>", "\n", label)
+    t = re.sub(r"<[^>]+>", "", t).replace("#quot;", '"')
+    return [html.unescape(x).strip() for x in t.split("\n") if x.strip()] or [""]
+
+
+def parse_flowchart(code):
+    """Mermaid flowchart text (as written here) -> (direction, nodes, edges, links).
+    nodes: {id: {"lines", "shape", "cls"}}; edges: [(a, b, label, dashed)]; links: {id: href or js}."""
+    lines = code.split("\n")
+    direction = (lines[0].split() + ["TB"])[1] if lines else "TB"
+    nodes, edges, links, ext = {}, [], {}, set()
+    for ln in lines[1:]:
+        s = ln.strip()
+        if not s or s.startswith(("subgraph", "end", "classDef", "style", "%%")):
+            continue
+        if s.startswith("class "):
+            parts = s.split()
+            if parts[-1] == "ext":
+                ext.update(parts[1].split(","))
+            continue
+        m = re.match(r'click (\w+) (href "([^"]*)"|call (.*))$', s)
+        if m:
+            links[m.group(1)] = m.group(3) if m.group(3) is not None else "js:" + m.group(4)
+            continue
+        if _ARROW.search(s):
+            ids = re.split(r'\s*(?:-\.->|-->)\s*(?:\|"(?:[^"]|#quot;)*"\|\s*)?', s)
+            arrows = _ARROW.findall(s)
+            for i, (arrow, lbl) in enumerate(arrows):
+                if i + 1 < len(ids):
+                    edges.append((ids[i].strip(), ids[i + 1].strip(), " ".join(_plain(lbl)), arrow == "-.->"))
+            continue
+        m = re.match(r'(\w+)\s*(.*)$', s)
+        if not m:
+            continue
+        nid_, rest = m.group(1), m.group(2)
+        for a, b, shape in _SHAPES:
+            if rest.startswith(a) and rest.endswith(b):
+                inner = rest[len(a):len(rest) - len(b)].strip()
+                inner = inner[1:-1] if inner.startswith('"') and inner.endswith('"') else inner
+                nodes[nid_] = {"lines": _plain(inner), "shape": shape, "cls": ""}
+                break
+    for a, b, _, _ in edges:
+        for n in (a, b):
+            nodes.setdefault(n, {"lines": [n], "shape": "box", "cls": ""})
+    for n in ext:
+        if n in nodes:
+            nodes[n]["cls"] = "ext"
+    return direction, nodes, edges, links
+
+
+def layout_flowchart(direction, nodes, edges, cw=6.4, lh=15):
+    """Layered layout: {id: (x, y, w, h)}, total (W, H), and which edges point backwards."""
+    ids = list(nodes)
+    succ = {n: [] for n in ids}
+    for a, b, _, _ in edges:
+        succ[a].append(b)
+    state, back = {}, set()
+
+    def dfs(n):                                  # back edges close cycles; they are drawn around the side
+        state[n] = 1
+        for m in succ[n]:
+            if state.get(m) == 1:
+                back.add((n, m))
+            elif m not in state:
+                dfs(m)
+        state[n] = 2
+    for n in ids:
+        if n not in state:
+            dfs(n)
+    rank = {n: 0 for n in ids}
+    for _ in range(len(ids)):
+        changed = False
+        for a, b, _, _ in edges:
+            if (a, b) not in back and a != b and rank[b] < rank[a] + 1:
+                rank[b] = rank[a] + 1
+                changed = True
+        if not changed:
+            break
+    size = {}
+    for n, d in nodes.items():
+        w = max(60, max(len(x) for x in d["lines"]) * cw + 24)
+        h = len(d["lines"]) * lh + 16
+        if d["shape"] == "dec":
+            w, h = w + 30, h + 18
+        if d["shape"] == "dot":
+            w = h = 18
+        size[n] = (w, h)
+    layers = {}
+    for n in ids:
+        layers.setdefault(rank[n], []).append(n)
+    order = {}
+    for r in sorted(layers):                     # keep children near their parents
+        prev = {p: i for i, p in enumerate(layers.get(r - 1, []))}
+        bary = lambda n: sum(prev[a] for a, b, _, _ in edges if b == n and a in prev) / \
+            max(1, sum(1 for a, b, _, _ in edges if b == n and a in prev)) if any(b == n and a in prev for a, b, _, _ in edges) else 1e9
+        layers[r].sort(key=lambda n: (bary(n), ids.index(n)))
+        for i, n in enumerate(layers[r]):
+            order[n] = i
+    tb = direction in ("TB", "TD")
+    gap_in, gap_out, pos = 28, (64 if direction in ("TB", "TD") else 110), {}
+    along = 20
+    spans = []
+    for r in sorted(layers):
+        thick = max((size[n][1] if tb else size[n][0]) for n in layers[r])
+        span = sum((size[n][0] if tb else size[n][1]) for n in layers[r]) + gap_in * (len(layers[r]) - 1)
+        spans.append(span)
+        across = 20
+        for n in layers[r]:
+            w, h = size[n]
+            if tb:
+                pos[n] = [across, along + (thick - h) / 2, w, h]
+                across += w + gap_in
+            else:
+                pos[n] = [along + (thick - w) / 2, across, w, h]
+                across += h + gap_in
+        along += thick + gap_out
+    widest = max(spans or [0])
+    for r in sorted(layers):                     # centre each layer
+        span = spans[sorted(layers).index(r)]
+        shift = (widest - span) / 2
+        for n in layers[r]:
+            pos[n][0 if tb else 1] += shift
+    W = (widest + 40 + 120) if tb else along
+    H = along if tb else (widest + 40 + 120)
+    return {n: tuple(v) for n, v in pos.items()}, (W, H), back
+
+
+def _edge_path(pa, pb, tb, is_back, lane=0, W=0, H=0):
+    xa, ya, wa, ha = pa
+    xb, yb, wb, hb = pb
+    skip = (yb - (ya + ha) > 100) if tb else (xb - (xa + wa) > 120)
+    if skip and not is_back:                     # jumps over a layer: run down the outer edge, clear of the boxes
+        if tb:
+            x = W - 30 - lane * 14
+            return [(xa + wa, ya + ha / 2), (x, ya + ha / 2), (x, yb + hb / 2), (xb + wb, yb + hb / 2)]
+        y = H - 30 - lane * 14
+        return [(xa + wa / 2, ya + ha), (xa + wa / 2, y), (xb + wb / 2, y), (xb + wb / 2, yb + hb)]
+    if is_back:                                  # around the far side
+        if tb:
+            x = max(xa + wa, xb + wb) + 24
+            return [(xa + wa, ya + ha / 2), (x, ya + ha / 2), (x, yb + hb / 2), (xb + wb, yb + hb / 2)]
+        y = max(ya + ha, yb + hb) + 24
+        return [(xa + wa / 2, ya + ha), (xa + wa / 2, y), (xb + wb / 2, y), (xb + wb / 2, yb + hb)]
+    if tb:
+        x1, y1, x2, y2 = xa + wa / 2, ya + ha, xb + wb / 2, yb
+        ym = y1 + (y2 - y1) / 2
+        return [(x1, y1), (x1, ym), (x2, ym), (x2, y2)]
+    x1, y1, x2, y2 = xa + wa, ya + ha / 2, xb, yb + hb / 2
+    xm = x1 + (x2 - x1) / 2
+    return [(x1, y1), (xm, y1), (xm, y2), (x2, y2)]
+
+
+def flowchart_svg(code):
+    """A static SVG of a flowchart, styled with the page's CSS variables; '' if it cannot be drawn."""
+    try:
+        direction, nodes, edges, links = parse_flowchart(code)
+        if not nodes:
+            return ""
+        pos, (W, H), back = layout_flowchart(direction, nodes, edges)
+    except Exception:
+        return ""
+    tb = direction in ("TB", "TD")
+    out = [f'<svg class="static" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {W:.0f} {H:.0f}" '
+           f'width="{W:.0f}" height="{H:.0f}" font-family="IBM Plex Mono,Consolas,monospace" font-size="11">',
+           '<defs><marker id="arr" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="7" markerHeight="7" orient="auto">'
+           '<path d="M0 0L8 4L0 8z" style="fill:var(--ink)"/></marker></defs>']
+    labels, lane = [], 0
+    for a, b, lbl, dashed in edges:
+        pts = _edge_path(pos[a], pos[b], tb, (a, b) in back or a == b, lane, W, H)
+        if len(pts) == 4 and (pts[1][0] >= W - 30 - lane * 14 - 1 if tb else pts[1][1] >= H - 30 - lane * 14 - 1):
+            lane += 1
+        d = "M" + " L".join(f"{x:.1f} {y:.1f}" for x, y in pts)
+        dash = ' stroke-dasharray="5 4"' if dashed else ""
+        out.append(f'<path d="{d}" fill="none" style="stroke:var(--ink)" stroke-width="1.3"{dash} marker-end="url(#arr)"/>')
+        if lbl:
+            (x1, y1), (x2, y2) = pts[1], pts[2]
+            labels.append(((x1 + x2) / 2, (y1 + y2) / 2, lbl[:40]))
+    for n, d in nodes.items():
+        x, y, w, h = pos[n]
+        dash = ' stroke-dasharray="6 4"' if d["cls"] == "ext" or d["shape"] == "ext" else ""
+        fill = "none" if dash else "var(--box)"
+        if d["shape"] == "dec":
+            shape = (f'<path d="M{x + w / 2:.1f} {y:.1f}L{x + w:.1f} {y + h / 2:.1f}L{x + w / 2:.1f} {y + h:.1f}'
+                     f'L{x:.1f} {y + h / 2:.1f}Z"')
+        elif d["shape"] == "dot":
+            shape = f'<circle cx="{x + w / 2:.1f}" cy="{y + h / 2:.1f}" r="7"'
+        else:
+            rx = h / 2 if d["shape"] == "pill" else 1
+            shape = f'<rect x="{x:.1f}" y="{y:.1f}" width="{w:.1f}" height="{h:.1f}" rx="{rx:.1f}"'
+        g = [f'{shape} style="fill:{fill};stroke:var(--ink)" stroke-width="1.5"{dash}/>']
+        for i, t in enumerate(d["lines"]):
+            ty = y + h / 2 - (len(d["lines"]) - 1) * 7.5 + i * 15 + 4
+            weight = ' font-weight="600"' if i == 0 and len(d["lines"]) > 1 else ""
+            g.append(f'<text x="{x + w / 2:.1f}" y="{ty:.1f}" text-anchor="middle" style="fill:var(--text)"{weight}>'
+                     f'{esc(t)}</text>')
+        link = links.get(n, "")
+        if link.startswith("js:"):
+            out.append(f'<g class="node" style="cursor:pointer" onclick="{esc(link[3:])}">' + "".join(g) + "</g>")
+        elif link:
+            out.append(f'<a href="{esc(link)}">' + "".join(g) + "</a>")
+        else:
+            out.append("<g>" + "".join(g) + "</g>")
+    for x, y, t in labels:
+        w = len(t) * 6.4 + 8
+        out.append(f'<rect x="{x - w / 2:.1f}" y="{y - 8:.1f}" width="{w:.1f}" height="16" style="fill:var(--ground)"/>'
+                   f'<text x="{x:.1f}" y="{y + 4:.1f}" text-anchor="middle" style="fill:var(--text)">{esc(t)}</text>')
+    out.append("</svg>")
+    return "".join(out)
+
+
+def diagram_list(code):
+    """Last resort when even the static drawing fails: the boxes and arrows as a list."""
+    try:
+        _, nodes, edges, _ = parse_flowchart(code)
+    except Exception:
+        return '<p class="note">This diagram could not be drawn.</p>'
+    rows = "".join(f'<li>{esc(" · ".join(nodes[a]["lines"][:1]))} → {esc(" · ".join(nodes[b]["lines"][:1]))}'
+                   f'{" (" + esc(lbl) + ")" if lbl else ""}</li>' for a, b, lbl, _ in edges[:200])
+    return f'<ul class="dlist">{rows}</ul>' if rows else '<p class="note">This diagram could not be drawn.</p>'
+
+
+def sequence_list(code):
+    """Readable text of a sequence diagram (fallback)."""
+    rows = []
+    for ln in code.split("\n")[1:]:
+        m = re.match(r"\s*(\w+)\s*(-->>|->>)\s*(\w+):\s*(.*)$", ln)
+        if m:
+            rows.append(f"<li>{esc(m.group(1))} → {esc(m.group(3))}: {esc(html.unescape(m.group(4)))}</li>")
+        m = re.match(r"\s*Note over .*?:\s*(.*)$", ln)
+        if m:
+            rows.append(f'<li class="WARN">{esc(html.unescape(m.group(1)))}</li>')
+    return f'<ul class="dlist">{"".join(rows)}</ul>'
+
+
 # ---------------------------------------------------------------- HTML
 CSS = r"""
 @font-face{font-family:'IBM Plex Sans';src:url(fonts/IBMPlexSans-Variable.ttf) format('truetype');font-weight:100 700}
@@ -962,7 +1208,8 @@ details>summary{cursor:pointer;color:var(--sel);margin:8px 0;font-family:'IBM Pl
 .dia{position:relative;background:var(--panel2);border:1px solid var(--border);overflow:hidden;min-height:140px;cursor:grab}
 .dia .tools{position:absolute;right:8px;top:8px;z-index:2;display:flex;gap:4px}
 .dia .tools button{border:1px solid var(--border);background:var(--panel);color:var(--text);padding:1px 8px;cursor:pointer;font:11px 'IBM Plex Mono',monospace}
-.dia .mermaid{margin:0;padding:14px;background:none;border:0;overflow:visible}
+.dia .art{padding:14px}.dia .art svg{display:block}
+.dlist{font-family:'IBM Plex Mono',Consolas,monospace;font-size:12px;margin:0;padding-left:20px}
 .note{color:var(--muted);font-size:12px}
 .never{border:1px solid var(--amber);color:var(--amber);padding:8px 12px;margin:10px 0;font-size:13px}
 .list a{display:inline-block;border:1px solid var(--ink);background:var(--box);color:var(--text);padding:4px 10px;margin:0 6px 6px 0;font-size:13px;cursor:pointer}
@@ -985,10 +1232,16 @@ const pages=[...document.querySelectorAll('.page')];
 function show(id){id=id||'home';if(!document.getElementById(id))id='home';pages.forEach(p=>p.classList.toggle('on',p.id===id));
  document.querySelectorAll('#side a').forEach(a=>a.classList.toggle('on',a.getAttribute('href')==='#'+id));
  const p=document.getElementById(id);render(p);window.scrollTo(0,0);}
-async function render(p){const ds=[...p.querySelectorAll('.mermaid:not([data-processed])')];
- if(ds.length&&window.mermaid){try{await mermaid.run({nodes:ds});}catch(e){console.error(e);}}
+let nDia=0;const useMermaid=!!window.mermaid&&!/[?&]static/.test(location.search);
+function code(box){const b=atob(box.dataset.code);return new TextDecoder().decode(Uint8Array.from(b,c=>c.charCodeAt(0)));}
+async function render(p){
+ for(const box of p.querySelectorAll('.dia:not([data-done])')){box.dataset.done=1;
+  if(useMermaid){try{const r=await mermaid.render('mmd'+(nDia++),code(box));const art=box.querySelector('.art');art.innerHTML=r.svg;
+   if(r.bindFunctions)r.bindFunctions(art);box.dataset.drawn='mermaid';}
+   catch(e){console.warn('diagram kept as a static drawing:',e&&e.message);box.dataset.drawn='static';}}
+  else box.dataset.drawn='static';}
  p.querySelectorAll('.dia').forEach(zoom);}
-function zoom(box){if(box.dataset.z)return;const g=box.querySelector('.mermaid svg');if(!g)return;box.dataset.z=1;let s=1,x=0,y=0,drag=null;
+function zoom(box){if(box.dataset.z)return;const g=box.querySelector('.art svg');if(!g)return;box.dataset.z=1;let s=1,x=0,y=0,drag=null;
  const vb=g.viewBox&&g.viewBox.baseVal,w=(vb&&vb.width)||g.getBoundingClientRect().width,h=(vb&&vb.height)||g.getBoundingClientRect().height;
  g.style.width=w+'px';g.style.height=h+'px';g.style.maxWidth='none';g.style.transformOrigin='0 0';
  const fit=Math.min(1,(box.clientWidth-30)/Math.max(w,1));box.style.height=Math.max(170,Math.min(h*fit+50,innerHeight*0.78))+'px';
@@ -1017,7 +1270,7 @@ document.querySelectorAll('.filters input').forEach(cb=>cb.addEventListener('cha
 document.getElementById('theme').onclick=()=>{localStorage.setItem('vidocs-theme',document.documentElement.classList.contains('paper')?'dark':'paper');location.reload();};
 window.addEventListener('hashchange',()=>show(location.hash.slice(1)));
 const paper=document.documentElement.classList.contains('paper'),css=getComputedStyle(document.documentElement),v=n=>css.getPropertyValue(n).trim();
-if(window.mermaid){mermaid.initialize({startOnLoad:false,securityLevel:'loose',theme:'base',maxTextSize:2000000,maxEdges:20000,
+if(useMermaid){mermaid.initialize({startOnLoad:false,securityLevel:'loose',suppressErrorRendering:true,theme:'base',maxTextSize:2000000,maxEdges:20000,
  themeVariables:{fontFamily:"'IBM Plex Mono',Consolas,monospace",fontSize:'13px',background:'transparent',primaryColor:v('--box'),primaryBorderColor:v('--ink'),
  primaryTextColor:v('--text'),lineColor:v('--ink'),secondaryColor:v('--panel'),tertiaryColor:v('--panel'),edgeLabelBackground:v('--ground'),
  clusterBkg:'transparent',clusterBorder:v('--border'),actorBkg:v('--box'),actorBorder:v('--ink'),actorTextColor:v('--text'),signalColor:v('--ink'),
@@ -1036,7 +1289,12 @@ def dia(code, note=""):
         return '<p class="note">Nothing to draw.</p>'
     if code.startswith("flowchart"):
         code += MERMAID_CLASSES
-    return (f'<div class="dia"><div class="tools"></div><pre class="mermaid">{esc(code)}</pre></div>'
+    if code.startswith("flowchart"):
+        art = flowchart_svg(code) or diagram_list(code)
+    else:
+        art = sequence_list(code) if code.startswith("sequenceDiagram") else diagram_list(code)
+    data = base64.b64encode(code.encode("utf-8")).decode("ascii")   # never shown as text, whatever happens
+    return (f'<div class="dia" data-code="{data}"><div class="tools"></div><div class="art">{art}</div></div>'
             + (f'<p class="note">{esc(note)}</p>' if note else '')
             + '<p class="note">Drag to pan · Ctrl + wheel or the buttons to zoom · click a box to go deeper.</p>')
 
@@ -1069,6 +1327,15 @@ def asset_file(name):
         if d and os.path.isfile(p):
             return p
     return ""
+
+
+def _inline_js():
+    """Mermaid's code, put inside the page so the docs need no second file (file:// pages may not load one)."""
+    js = mermaid_js()
+    if not js:
+        return ""
+    with open(js, encoding="utf-8") as f:
+        return f.read().replace("</script", "<\\/script")
 
 
 def write_html(doc, folder):
@@ -1110,7 +1377,8 @@ def write_html(doc, folder):
     out = f"""<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><title>{esc(project)} · design notes</title>
 <meta name="viewport" content="width=device-width,initial-scale=1"><link rel="icon" href="icon.png">
 <script>if(localStorage.getItem('vidocs-theme')==='paper')document.documentElement.classList.add('paper');</script>
-<style>{CSS}</style><script src="{MERMAID}"></script></head><body>
+<style>{CSS}</style><noscript><style>.page{{display:block;border-bottom:1px solid var(--border);padding-bottom:30px}}</style></noscript>
+<script>{_inline_js()}</script></head><body>
 <header id="top"><img class="logo" src="icon.png" alt="" width="24" height="24"><div class="word">VI EXPORTER</div><div class="proj">{esc(project)} · {esc(doc.data.get('app', ''))}</div>
 <input id="q" placeholder="filter VIs · Enter searches every sheet"><button id="theme">dark / paper</button></header>
 <nav id="side">{''.join(nav)}</nav><main id="main">{''.join(body)}</main>
@@ -1119,9 +1387,9 @@ def write_html(doc, folder):
     path = os.path.join(folder, "index.html")
     with open(path, "w", encoding="utf-8") as f:
         f.write(out)
-    js = mermaid_js()
-    if js:
-        shutil.copyfile(js, os.path.join(folder, MERMAID))
+    stale = os.path.join(folder, MERMAID)            # older builds kept it as a separate file
+    if os.path.isfile(stale):
+        os.remove(stale)
     os.makedirs(os.path.join(folder, "fonts"), exist_ok=True)
     for name in FONT_FILES:
         src = vendor_file(name)

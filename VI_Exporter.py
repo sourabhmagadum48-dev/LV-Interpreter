@@ -43,7 +43,7 @@ import traceback
 from collections import Counter
 
 APP = "VI Exporter"
-VERSION = "3.2.0"
+VERSION = "3.2.1"
 AUTHOR = "Mad G"
 CREDIT = f"Built by {AUTHOR}"
 
@@ -125,7 +125,16 @@ class LabVIEW:
         return ole.Invoke(ole.GetIDsOfNames(name), 0, self._G, True)
 
     def _open(self, path):
-        ref = self._call(self.app, "GetVIReference", path, "", False, 0)
+        try:
+            ref = self._call(self.app, "GetVIReference", path, "", False, 0)
+        except Exception as e:
+            if "0x465" in str(e):               # LabVIEW error 1125
+                raise RuntimeError(
+                    f"{os.path.basename(path)} was saved in a newer LabVIEW than the one running "
+                    f"(LabVIEW {self.version}). Open it in the newer LabVIEW and use "
+                    "File > Save for Previous Version, or use the helper VIs shipped with VI Exporter "
+                    "(saved for LabVIEW 2020, they open in 2020 and later).") from None
+            raise
         if ref is None:
             raise RuntimeError(f"LabVIEW returned no reference to {path}")
         return ref
@@ -3450,8 +3459,12 @@ def gui():
     class App(tk.Tk):
         def __init__(self):
             super().__init__()
+            self.dpi = max(1.0, self.winfo_fpixels("1i") / 96.0)     # pixel sizes below scale with Windows' setting
+            px = lambda v: int(round(v * self.dpi))
+            self.px = px
             self.title(f"{APP}  -  {CREDIT}")
-            self.geometry(f"1360x{min(860, self.winfo_screenheight() - 90)}")
+            self.geometry(f"{min(self.px(1360), self.winfo_screenwidth() - 40)}x"
+                          f"{min(self.px(860), self.winfo_screenheight() - self.px(90))}")
             self.minsize(1000, 600)
             self.cfg = load_cfg()
             self.q = queue.Queue()
@@ -3487,10 +3500,10 @@ def gui():
         # ---------------- layout
         def _build(self):
             self._menu()
-            self.top = tk.Frame(self, height=48)
+            self.top = tk.Frame(self, height=self.px(48))
             self.top.pack(fill="x")
             self.top.pack_propagate(False)
-            self.mark = tk.Canvas(self.top, width=26, height=26, highlightthickness=0)
+            self.mark = tk.Canvas(self.top, width=self.px(26), height=self.px(26), highlightthickness=0)
             self.mark.pack(side="left", padx=(16, 10))
             self.word = tk.Label(self.top, text="V I   E X P O R T E R")
             self.word.pack(side="left")
@@ -3517,7 +3530,7 @@ def gui():
             body = tk.Frame(self)
             body.pack(fill="both", expand=True)
             self.body = body
-            self.side = tk.Frame(body, width=232)
+            self.side = tk.Frame(body, width=self.px(232))
             self.side.pack(side="left", fill="y")
             self.side.pack_propagate(False)
             self.side_line = tk.Frame(body, width=1)
@@ -3587,10 +3600,10 @@ def gui():
             m = self.mark
             m.delete("all")
             m.configure(background=c["head"])
-            icon = self._img("icon_24.png")
+            icon = self._img(f"icon_{24 if self.dpi < 1.2 else 32 if self.dpi < 1.6 else 48}.png")
             if icon:
-                m.create_image(13, 13, image=icon)
-            stamp = self._img(f"stamp_{self.theme}_64.png")
+                m.create_image(self.px(13), self.px(13), image=icon)
+            stamp = self._img(f"stamp_{self.theme}_{64 if self.dpi < 1.6 else 128}.png")
             if stamp:
                 self.stamp_lbl.configure(image=stamp, background=c["side"])
 
@@ -3627,7 +3640,7 @@ def gui():
             cols.pack(fill="both", expand=True)
             left = tk.Frame(cols)
             left.pack(side="left", fill="both", expand=True, padx=(0, 16))
-            right = tk.Frame(cols, width=430)
+            right = tk.Frame(cols, width=self.px(430))
             right.pack(side="right", fill="y")
             o, self.five_box = self._panel(left, "How it works, in five lines")
             o.pack(fill="x")
@@ -3668,9 +3681,65 @@ def gui():
             row = tk.Frame(tab)
             row.pack(fill="x", pady=8)
             ttk.Button(row, text="Open the drawing  →", style="Accent.TButton", command=lambda: self._open_docs("map")).pack(side="left")
-            tk.Label(row, text="  The drawing opens in your browser; every loop in it can be clicked.",
+            tk.Label(row, text="  Click a loop to open its sheet. Drag to move the drawing.",
                      font=(self.f_sans, 10)).pack(side="left")
-            self.map_text = self._textbox(tab)
+            box = tk.Frame(tab, highlightthickness=1)
+            box.pack(fill="both", expand=True)
+            self.map_box = box
+            self.map_cv = tk.Canvas(box, highlightthickness=0, borderwidth=0)
+            sy = ttk.Scrollbar(box, orient="vertical", command=self.map_cv.yview)
+            sx = ttk.Scrollbar(box, orient="horizontal", command=self.map_cv.xview)
+            self.map_cv.configure(yscrollcommand=sy.set, xscrollcommand=sx.set)
+            sx.pack(side="bottom", fill="x")
+            sy.pack(side="right", fill="y")
+            self.map_cv.pack(side="left", fill="both", expand=True)
+            self.map_cv.bind("<ButtonPress-1>", lambda e: self.map_cv.scan_mark(e.x, e.y))
+            self.map_cv.bind("<B1-Motion>", lambda e: self.map_cv.scan_dragto(e.x, e.y, gain=1))
+            self.map_code = ""
+
+        def _draw_map(self):
+            """The system map on a canvas: same layout as the docs' static drawing (vi_docs)."""
+            import vi_docs
+            c, cv = THEMES[self.theme], self.map_cv
+            cv.delete("all")
+            cv.configure(background=c["panel"])
+            self.map_box.configure(background=c["panel"], highlightbackground=c["line"])
+            if not self.map_code:
+                cv.create_text(20, 20, anchor="nw", text="Run an export, or open one, to draw the map.",
+                               fill=c["muted"], font=(self.f_sans, 11))
+                return
+            direction, nodes, edges, links = vi_docs.parse_flowchart(self.map_code)
+            pos, (W, H), back = vi_docs.layout_flowchart(direction, nodes, edges, cw=7.2, lh=17)
+            tb = direction in ("TB", "TD")
+            mono = (self.f_mono, 9)
+            lane = 0
+            for a, b, lbl, dashed in edges:
+                pts = vi_docs._edge_path(pos[a], pos[b], tb, (a, b) in back or a == b, lane, W, H)
+                if len(pts) == 4 and (pts[1][0] >= W - 31 - lane * 14 if tb else pts[1][1] >= H - 31 - lane * 14):
+                    lane += 1
+                cv.create_line(*[v for pt in pts for v in pt], fill=c["ink"], width=1.3, arrow="last",
+                               dash=(5, 4) if dashed else ())
+                if lbl:
+                    (x1, y1), (x2, y2) = pts[1], pts[2]
+                    t = cv.create_text((x1 + x2) / 2, (y1 + y2) / 2, text=lbl[:40], fill=c["text"], font=mono)
+                    r = cv.create_rectangle(cv.bbox(t), fill=c["panel"], outline="")
+                    cv.tag_lower(r, t)
+            for n, d in nodes.items():
+                x, y, w, h = pos[n]
+                tag = f"n_{n}"
+                ext = d["cls"] == "ext" or d["shape"] == "ext"
+                kw = dict(outline=c["ink"], width=1.5, fill="" if ext else c["box"], dash=(6, 4) if ext else (), tags=tag)
+                cv.create_rectangle(x, y, x + w, y + h, **kw)
+                for i, t in enumerate(d["lines"]):
+                    ty = y + h / 2 - (len(d["lines"]) - 1) * 8.5 + i * 17
+                    cv.create_text(x + w / 2, ty, text=t, fill=c["text"], tags=tag,
+                                   font=(self.f_mono, 9, "bold") if i == 0 and len(d["lines"]) > 1 else mono)
+                href = links.get(n, "")
+                if href.startswith("#"):
+                    cv.tag_bind(tag, "<Button-1>", lambda e, h_=href[1:]: self._open_docs(h_))
+                    cv.tag_bind(tag, "<Enter>", lambda e: cv.configure(cursor="hand2"))
+                    cv.tag_bind(tag, "<Leave>", lambda e: cv.configure(cursor=""))
+            cv.configure(scrollregion=(0, 0, W, H))
 
         def _page_loops(self):
             tab = tk.Frame(self.nb)
@@ -3894,7 +3963,7 @@ def gui():
             s.configure("Amber.TButton", background=c["amber"], foreground="#0D2742" if self.theme == "dark" else "#FFFFFF",
                         bordercolor=c["amber"], font=(self.f_mono, 10, "bold"), padding=(10, 8))
             s.map("Amber.TButton", background=[("active", c["amber"]), ("disabled", c["line"])])
-            s.configure("Treeview", background=c["panel"], fieldbackground=c["panel"], foreground=c["text"], rowheight=26,
+            s.configure("Treeview", background=c["panel"], fieldbackground=c["panel"], foreground=c["text"], rowheight=self.px(26),
                         borderwidth=0, font=sans)
             s.map("Treeview", background=[("selected", c["sel"])], foreground=[("selected", c["text"])])
             s.configure("Treeview.Heading", background=c["bg"], foreground=c["muted"], font=(self.f_mono, 8), relief="flat")
@@ -3964,6 +4033,7 @@ def gui():
                 self.chk.tag_configure(sv, foreground=c[sv])
             self._apply_font()
             self._page_changed(self.nb.current)
+            self._draw_map()
 
         def _toggle_theme(self):
             self.theme = "paper" if self.theme == "dark" else "dark"
@@ -4090,7 +4160,11 @@ def gui():
 
         def _worker(self, hd, roots, skip, pr=""):
             try:
-                lv = LabVIEW(hd)
+                try:
+                    lv = LabVIEW(hd)
+                except RuntimeError as e:       # our own clear message, no traceback
+                    self.q.put(("fail", str(e)))
+                    return
                 results, errors, tree = walk(lv, roots, skip,
                                              lambda p, n: self.q.put(("progress", f"VI {n}: {os.path.basename(p)}")))
                 self.q.put(("progress", f"checks across {len(results)} VIs"))
@@ -4181,15 +4255,9 @@ def gui():
             self.five.configure(text="\n".join(f"{i}.  {x}" for i, x in enumerate(sh.five_lines(), 1)) or "No parallel loops found.")
             worth = vi_docs.top_issues(doc, 5)
             self.worth.configure(text="\n".join(f"{c[:5].strip()}   {c[5:].strip()[:150]}" for _, c in worth) or "Nothing flagged.",
-                                 wraplength=760)
-            lines = []
-            for x in sh.loops:
-                lines += [f"{x['name'].upper()}", f"  {x['vi']} {x['tag']} · {x['paced']}", f"  {x['line']}"]
-                for c in sh._sends(x):
-                    to = sorted({r["vi"] + " " + r["loop"].split(" [")[0] for r in c["receivers"]})
-                    lines.append(f"  sends on {c['kind']} \"{c['name']}\" to {', '.join(to) or '?'}")
-                lines.append("")
-            self._set_text(self.map_text, "\n".join(lines))
+                                 wraplength=self.px(760))
+            self.map_code = sh.map_chart()
+            self._draw_map()
             self.loop_tv.delete(*self.loop_tv.get_children())
             for x in sh.loops:
                 self.loop_tv.insert("", "end", iid=x["sheet"], values=(x["name"], f"{x['vi']} {x['tag']}", x["paced"], x["line"]))
@@ -4412,7 +4480,7 @@ def gui():
             w.title(f"About {APP}")
             w.resizable(False, False)
             w.transient(self)
-            stamp = self._img(f"stamp_{self.theme}_128.png")
+            stamp = self._img(f"stamp_{self.theme}_{128 if self.dpi < 1.6 else 256}.png")
             if stamp:
                 tk.Label(w, image=stamp, background=c["panel"]).pack()
             for text, font, fg in ((APP.upper(), (self.f_cond, 18, "bold"), c["text"]),
@@ -4433,9 +4501,12 @@ def gui():
     if sys.platform == "win32":
         try:
             import ctypes
-            ctypes.windll.shcore.SetProcessDpiAwareness(1)
+            ctypes.windll.shcore.SetProcessDpiAwareness(2)          # per-monitor: sharp text and icons at 125/150 %
         except Exception:
-            pass
+            try:
+                ctypes.windll.user32.SetProcessDPIAware()
+            except Exception:
+                pass
     if sys.platform == "win32":
         try:
             import ctypes
@@ -4447,7 +4518,7 @@ def gui():
     try:
         if ico:
             app.iconbitmap(default=ico)
-        big = [app._img(f"icon_{n}.png") for n in (256, 64, 32, 16)]
+        big = [app._img(f"icon_{n}.png") for n in (256, 64, 48, 40, 32, 24, 20, 16)]   # Windows picks per DPI
         if all(big):
             app.iconphoto(True, *big)
     except tk.TclError:
