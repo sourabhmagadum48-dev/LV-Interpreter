@@ -132,6 +132,7 @@ class Doc:
                     continue                                     # functional global: runs once
                 out.append({"key": k, "vi": self.name[k], "tag": lp.tag, "loop": f"{lp.tag} {V.kind(lp)}",
                             "pace": rep["pace"], "rate": rep["rate"], "work": rep["work"], "some": rep["some"],
+                            "ms": rep["ms"], "block": [d.node(w, tag=False) for w in rep["blocking"]][:1],
                             "role": self._role(m, lp, rep)})
         return out
 
@@ -433,6 +434,12 @@ def grpc_flow(doc):
     return "\n".join(lines)
 
 
+def _frame_label(s, i):
+    """Short branch label of a frame: 'Init', 'True', 'Value Change'."""
+    nm = s.names[i] if i < len(s.names) else f"frame {i}"
+    return nm.replace('"', "").strip() or f"frame {i}"
+
+
 class Logic:
     """Flowchart of one VI: structures as decisions/loops, each frame with its main actions."""
 
@@ -454,14 +461,15 @@ class Logic:
         names = [self.d.node(o, tag=False) for o in sorted(nodes, key=lambda o: (rank(o), o.idx))]
         names = [x for x in dict.fromkeys(names) if x.lower() not in ("merge errors", "bundle by name",
                                                                        "unbundle by name")]
-        return V._short(names, 4) if names else f"{len(nodes)} node(s)"
+        more = f"<br/>+{len(names) - 5} more" if len(names) > 5 else ""
+        return "<br/>".join(lab(x, 48) for x in names[:5]) + more if names else f"{len(nodes)} node(s)"
 
     def body(self, diag, prev, depth):
         """Chain the diagram's actions and structures after node prev; returns the last node id."""
         act = self.actions(diag)
         if act:
             a = self.new()
-            self.lines.append(f'  {a}["{lab(act, 90)}"]')
+            self.lines.append(f'  {a}["{act}"]')
             self.lines.append(f"  {prev} --> {a}")
             prev = a
         structs = sorted([o for o in diag.kids if o.is_structure and o.tag], key=lambda o: (o.pos[0], o.pos[1]))
@@ -522,13 +530,13 @@ class Logic:
                 if any(o.is_structure for o in f.kids):
                     entry = self.new()
                     self.lines.append(f'  {entry}["{lab(title, 50)}"]')
-                    self.lines.append(f"  {dec} --> {entry}")
+                    self.lines.append(f'  {dec} -->|"{lab(_frame_label(s, i), 24)}"| {entry}')
                     last = self.body(f, entry, depth + 1)
                 else:
                     last = self.new()
                     does = self.comm.case_summary(self.k, self.m, self.d, f)
                     self.lines.append(f'  {last}["{lab(title, 50)}<br/><small>{lab(does, 90)}</small>"]')
-                    self.lines.append(f"  {dec} --> {last}")
+                    self.lines.append(f'  {dec} -->|"{lab(_frame_label(s, i), 24)}"| {last}')
                 self.lines.append(f"  {last} --> {merge}")
             if len(live) > MAX_FRAMES:
                 more = self.new()
@@ -545,6 +553,14 @@ class Logic:
             self.lines.append(f"  {last} --> {fr}")
             last = self.body(f, fr, depth + 1)
         return last
+
+    def chart_frame(self, s, i, arrives):
+        """Flowchart of one frame (one message case): message arrives -> its logic -> done."""
+        self.lines.append(f'  start(["{lab(arrives, 50)}"])')
+        last = self.body(s.frames[i], "start", 1)
+        self.lines.append('  stop(["done: wait for the next message"])')
+        self.lines.append(f"  {last} --> stop")
+        return "\n".join(self.lines)
 
     def chart(self):
         if self.m is None or self.m.root is None:
@@ -587,104 +603,495 @@ def fix_for(text):
     return ""
 
 
+# ---------------------------------------------------------------- plain words
+LOOP_NAMES = {"user-interface / event handler": "UI event loop", "event handler (user events)": "Event loop",
+              "gRPC request handler": "gRPC request handler", "message handler (consumer)": "Message handler",
+              "consumer": "Consumer loop", "acquisition": "Acquisition loop", "logging": "Logger loop",
+              "worker / polling loop": "Polling loop", "worker": "Worker loop"}
+TOUCH = {"DAQ": "DAQ", "instrument/network I/O": "I/O", "file I/O": "FILE", "UI": "UI", "dialog": "DIALOG",
+         "error dialog": "DIALOG"}
+FONT_FILES = ("IBMPlexSans-Variable.ttf", "IBMPlexSansCondensed-Medium.ttf", "IBMPlexSansCondensed-SemiBold.ttf",
+              "IBMPlexMono-Regular.ttf", "IBMPlexMono-Medium.ttf", "IBM_PLEX_OFL.txt")
+
+
+def vendor_file(name):
+    js = mermaid_js()
+    p = os.path.join(os.path.dirname(js), "fonts", name) if js else ""
+    return p if p and os.path.isfile(p) else ""
+
+
+def plain_case(name):
+    """'"Init", "Start"' -> 'Init / Start'; 'case False' -> 'False'."""
+    msgs = V._frame_messages(re.sub(r"^(case|event)\s+", "", name))
+    return " / ".join(msgs) if msgs else name
+
+
+def _lower(s):
+    """Lower-case the first letter unless it starts an acronym (UI, DAQ, gRPC)."""
+    return s if len(s) > 1 and (s[1].isupper() or s[0] == "g") else s[:1].lower() + s[1:]
+
+
+def pace_words(lp):
+    if lp["pace"] == "blocking":
+        b = lp["block"][0] if lp["block"] else "a blocking call"
+        return "waits on " + re.sub(r"\.vim?$", "", b)
+    if lp["pace"] == "timed":
+        return f"every {lp['ms']} ms" if lp["ms"] is not None else "timed wait"
+    if lp["pace"] == "partial":
+        return "waits only in some cases"
+    return "never waits (runs flat out)"
+
+
+class Sheets:
+    """The drill-down documentation: home -> system map -> inside a loop -> one step's logic."""
+
+    def __init__(self, doc):
+        self.doc = doc
+        self.loops = self._map_loops()
+        self.by_base = {(x["vi"], x["tag"]): x for x in self.loops}
+        self.handlers = self._handlers()
+
+    # ---- which loops go on the map, with plain names and one line each
+    def _map_loops(self):
+        d = self.doc
+        talk = set()
+        for c in d.comm:
+            for s in c["senders"] + c["receivers"]:
+                talk.add((s["vi"], s["loop"].split(" [")[0].split(" ")[0]))
+        top = {d.name[k] for k in d.roots}
+        out, seen = [], Counter()
+        grpc = [x for x in d.loops if x["role"] == "gRPC request handler"]
+        for x in d.loops:
+            if x["role"] == "gRPC request handler":
+                continue
+            if x["vi"] in top or (x["vi"], x["tag"]) in talk:
+                out.append(dict(x))
+        if not out:
+            out = [dict(x) for x in d.loops if x["role"] != "gRPC request handler"][:12]
+        for x in out:
+            seen[LOOP_NAMES.get(x["role"], "Loop")] += 1
+        n = Counter()
+        for i, x in enumerate(out):
+            base = LOOP_NAMES.get(x["role"], "Loop")
+            n[base] += 1
+            x["name"] = base if seen[base] == 1 else f"{base} {n[base]}"
+            x["id"] = f"L{i + 1}"
+            x["sheet"] = f"loop-{i + 1}"
+            x["paced"] = pace_words(x)
+        if grpc:
+            out.append({"key": grpc[0]["key"], "vi": "gRPC", "tag": "", "loop": "", "role": "gRPC request handler",
+                        "name": "gRPC request handlers", "id": "G", "sheet": f"loop-{len(out) + 1}",
+                        "paced": f"{len(grpc)} handler loops, one per RPC", "work": {}, "some": {}, "pace": "blocking",
+                        "ms": None, "block": [], "members": grpc})
+        for x in out:
+            x["line"] = self._line(x)
+        return out
+
+    def _sends(self, x):
+        return [c for c in self.doc.comm if any(s["vi"] == x["vi"] and s["loop"].split(" [")[0].startswith(x["tag"])
+                                                for s in c["senders"]) and x["tag"]]
+
+    def _receives(self, x):
+        return [c for c in self.doc.comm if any(r["vi"] == x["vi"] and r["loop"].split(" [")[0].startswith(x["tag"])
+                                                for r in c["receivers"]) and x["tag"]]
+
+    def _line(self, x):
+        role, work = x["role"], {**x.get("some", {}), **x.get("work", {})}
+        sends = [c for c in self._sends(x) if not c["name"].startswith(("?", "("))]
+        recv = [c for c in self._receives(x) if not c["name"].startswith(("?", "("))]
+        q = lambda cs: ", ".join(f'"{c["name"]}"' for c in cs[:2])
+        if role.startswith("user-interface"):
+            return ("Waits for button presses and turns each one into a command on " + q(sends) + ".") if sends \
+                else "Waits for button presses and updates the front panel."
+        if role == "message handler (consumer)":
+            h = next((h for c in recv for h in c["handlers"]), None)
+            n = len(h["cases"]) if h else 0
+            return f"Runs one command at a time from {q(recv)}" + (f", {n} commands in all." if n else ".")
+        if role == "consumer":
+            return f"Takes data from {q(recv)}" + (" and writes it to files." if "file I/O" in work else " and processes it.")
+        if role == "acquisition":
+            return "Reads data from the hardware" + (f" and passes it on through {q(sends)}." if sends else ".")
+        if role == "logging":
+            return "Writes data to files on every pass."
+        if role == "gRPC request handler":
+            return "Answers requests from the gRPC client, one handler per RPC."
+        if role == "event handler (user events)":
+            return "Waits for events fired by other parts of the program."
+        kinds = [k for k in ("DAQ", "file I/O", "UI") if k in work]
+        what = {"DAQ": "talks to the hardware", "file I/O": "writes files", "UI": "updates the display"}
+        return f"Repeats {x['paced']}" + (": " + ", ".join(what[k] for k in kinds) + "." if kinds else ".")
+
+    # ---- message handlers in loops
+    def _handlers(self):
+        out = {}
+        for x in self.loops:
+            for c in self._receives(x):
+                for h in c.get("handlers", []):
+                    if h["vi"] == x["vi"] and f" in {x['tag']} " in h["structure"] + " ":
+                        out.setdefault(x["id"], (c, h))
+        return out
+
+    def five_lines(self):
+        order = ("user-interface / event handler", "message handler (consumer)", "acquisition", "consumer",
+                 "logging", "worker / polling loop", "worker", "event handler (user events)", "gRPC request handler")
+        out = []
+        for role in order:
+            for x in self.loops:
+                if x["role"] == role and len(out) < 5:
+                    out.append(f'The {_lower(x["name"])} ({x["vi"]}): {_lower(x["line"])}')
+        names = [cs for c, h in self.handlers.values() for cs in h["cases"]]
+        stops = [cs for w in ("exit", "stop", "shutdown", "quit") for cs in names
+                 if w in [m.lower() for m in cs["messages"]]] or \
+            [cs for cs in names if any(w in cs["case"].lower() for w in ("exit", "stop", "shutdown"))]
+        if stops and len(out) < 5:
+            out.append(f'Pressing {plain_case(stops[0]["case"])} stops the loops and releases the queues.')
+        return out
+
+    # ---- diagrams
+    def map_chart(self):
+        d, L = self.doc, ["flowchart TB"]
+        cls = []
+        for x in self.loops:
+            line = lab(x["line"], 96)
+            cut = line.find(" ", 44)                              # two short lines read better than one long one
+            line = line[:cut] + "<br/>" + line[cut + 1:] if cut > 0 else line
+            L.append(f'  {x["id"]}["<b>{lab(x["name"], 30)}</b><br/><span class=mono>{lab(x["vi"], 28)} '
+                     f'{lab(x["tag"])} · {lab(x["paced"], 34)}</span><br/>{line}"]')
+            L.append(f'  click {x["id"]} href "#{x["sheet"]}"')
+            cls.append(x["id"])
+        edges = set()
+        for c in d.comm:
+            if c["name"].startswith(("?", "(")):
+                continue
+            src = {self._at(s) for s in c["senders"]} - {None}
+            dst = {self._at(r) for r in c["receivers"]} - {None}
+            for a in src:
+                for b in dst:
+                    if (a, b, c["name"]) not in edges and (a != b or len(src) == 1):
+                        edges.add((a, b, c["name"]))
+                        L.append(f'  {a} -->|"{lab(c["kind"] + " " + c["name"], 30)}"| {b}')
+        ext = []
+        work = lambda x: {**x.get("some", {}), **x.get("work", {})}
+        reads = [x for x in self.loops if any("read" in t.lower() for t in work(x).get("DAQ", []))]
+        writes = [x for x in self.loops if any("write" in t.lower() for t in work(x).get("DAQ", []))]
+        io = [x for x in self.loops if "instrument/network I/O" in work(x)]
+        if reads or writes or io:
+            L.append('  HW[["Hardware<br/><span class=mono>DAQ / instruments</span>"]]')
+            ext.append("HW")
+            for x in reads + io:
+                L.append(f'  HW -.->|"signals in"| {x["id"]}')
+            for x in writes:
+                L.append(f'  {x["id"]} -.->|"outputs"| HW')
+        files = [x for x in self.loops if "file I/O" in work(x)]
+        if files:
+            L.append('  FS[("Files<br/><span class=mono>logs / reports</span>")]')
+            ext.append("FS")
+            for x in files:
+                L.append(f'  {x["id"]} -.->|"writes"| FS')
+        ui = [x for x in self.loops if x["role"].startswith("user-interface")]
+        if ui:
+            L.append('  OP(["Operator"])')
+            ext.append("OP")
+            for x in ui:
+                L.append(f'  OP -.->|"button presses"| {x["id"]}')
+        g = next((x for x in self.loops if x["id"] == "G"), None)
+        if g:
+            L.append('  PY(["gRPC client<br/><span class=mono>e.g. Python UI</span>"])')
+            ext.append("PY")
+            L.append(f'  PY -->|"{len((d.grpc or {}).get("services", []))} RPCs"| G')
+        L.append(f"  class {','.join(cls)} loop")
+        if ext:
+            L.append(f"  class {','.join(ext)} ext")
+        return "\n".join(L)
+
+    def _at(self, s):
+        """Map loop id for a sender/receiver location."""
+        base = s["loop"].split(" [")[0].split(" ")[0]
+        x = self.by_base.get((s["vi"], base))
+        if x:
+            return x["id"]
+        if any(m["vi"] == s["vi"] for g in self.loops if g["id"] == "G" for m in g["members"]):
+            return "G"
+        return None
+
+    def loop_detail(self, x):
+        """(chart, cases, operator, never) for a loop sheet. cases: [{id, title, ...side panel data}]."""
+        if x["id"] in self.handlers:
+            return self._handler_detail(x, *self.handlers[x["id"]])
+        L = ["flowchart LR", f'  W(["wait: {lab(x["paced"], 40)}"])']
+        prev, n = "W", 0
+        work = {**x.get("some", {}), **x.get("work", {})}
+        for kind_, items in work.items():
+            if kind_ in ("opens", "closes"):
+                continue
+            n += 1
+            L.append(f'  A{n}["{lab(kind_, 20)}<br/><span class=mono>{lab(V._short([i.split(" > ")[-1] for i in items], 2), 60)}</span>"]')
+            L.append(f"  {prev} --> A{n}")
+            prev = f"A{n}"
+        for c in self._sends(x):
+            n += 1
+            L.append(f'  A{n}[/"send on {lab(c["kind"] + " " + c["name"], 30)}"/]')
+            L.append(f"  {prev} --> A{n}")
+            prev = f"A{n}"
+        L.append(f'  {prev} -.->|"next pass"| W')
+        if x["id"] == "G":
+            L = ["flowchart LR", '  C(["request arrives"])']
+            for i, m in enumerate(x["members"][:20]):
+                L.append(f'  R{i}["{lab(m["vi"], 46)}"]')
+                L.append(f"  C --> R{i}")
+                L.append(f'  click R{i} href "#{self.doc.page[m["key"]]}"')
+        return "\n".join(L), [], [], []
+
+    def _handler_detail(self, x, c, h):
+        tag = (re.search(r" (#\d+) ", h["structure"]) or [None, ""])[1]
+        target, cases = {}, []
+        for i, cs in enumerate(h["cases"]):
+            cid = f"c{i}"
+            for m in cs["messages"]:
+                target[m.lower()] = cid
+            cases.append({"id": cid, "title": plain_case(cs["case"]), "raw": cs["case"], "does": cs["does"],
+                          "sent_by": [], "next": [], "index": i})
+        default = target.get("default")
+        by_id = {cs["id"]: cs for cs in cases}
+        internal = []
+        for s in c["senders"]:
+            src_case = _case_of(s["loop"], tag) if tag and s["vi"] == h["vi"] and f"{tag} case" in s["loop"] else None
+            src = target.get(src_case.lower()) if src_case else None
+            where = self._at(s)
+            who = next((y["name"] for y in self.loops if y["id"] == where), None) or \
+                (f"start-up ({s['vi']})" if s["loop"].startswith("top level") else f"{s['vi']} {s['loop'].split(' [')[0]}")
+            for m in s["messages"]:
+                for one in m.split(" or "):
+                    name = one.strip().strip('"')
+                    dst = target.get(name.lower()) or default
+                    if not dst:
+                        continue
+                    if src:
+                        internal.append((src, dst, name))
+                        by_id[src]["next"].append(name)
+                        by_id[dst]["sent_by"].append(f'case {by_id[src]["title"]}')
+                    else:
+                        by_id[dst]["sent_by"].append(who)
+                        if s["loop"].startswith("top level"):
+                            internal.append(("START", dst, name))
+        main = {a for a, _, _ in internal if a != "START"} | {b for _, b, _ in internal}
+        L = ["flowchart LR"]
+        if any(a == "START" for a, _, _ in internal):
+            L.append('  START(["start-up"])')
+        for cs in cases:
+            if cs["id"] in main:
+                L.append(f'  {cs["id"]}["<b>{lab(cs["title"], 28)}</b><br/><span class=mono>{lab(cs["does"].split("  [")[0], 46)}</span>"]')
+                L.append(f'  click {cs["id"]} call showCase("{x["sheet"]}","{cs["id"]}")')
+        for a, b, name in dict.fromkeys(internal):
+            L.append(f'  {a} -->|"{lab(name, 24)}"| {b}')
+        operator = [cs for cs in cases if cs["id"] not in main and cs["sent_by"]]
+        never = [cs for cs in cases if not cs["sent_by"] and cs["id"] not in main
+                 and cs["title"].lower() not in ("default", "error") and "default" not in cs["raw"].lower()]
+        m = self.doc.model(x["key"])
+        for cs in cases:
+            kinds = cs["does"].split("  [", 1)[1].rstrip("]").split(", ") if "  [" in cs["does"] else []
+            cs["touches"] = sorted({TOUCH[t] for t in kinds if t in TOUCH})
+            cs["steps"] = [p for p in cs["does"].split("  [")[0].split(", ") if p][:5] + \
+                [f'sends "{n}"' for n in dict.fromkeys(cs["next"])][:3]
+            cs["logic"] = f'case-{x["sheet"][5:]}-{cs["index"]}'
+        self._case_struct = getattr(self, "_case_struct", {})
+        if m is not None and tag:
+            s = next((o for o in m.objs if o.tag == tag), None)
+            self._case_struct[x["id"]] = s
+        return "\n".join(L) if len(L) > 1 else "", cases, operator, never
+
+
 # ---------------------------------------------------------------- HTML
 CSS = r"""
-:root{--bg:#f7f8fa;--panel:#fff;--text:#1d2330;--muted:#5d6675;--line:#dde1e7;--accent:#1f6feb;
---warn:#c62828;--check:#b26a00;--info:#1565c0;--code:#f1f3f6}
-html.dark{--bg:#14171c;--panel:#1b1f26;--text:#e6e9ee;--muted:#9aa3b0;--line:#2c323c;--accent:#58a6ff;
---warn:#ff6b6b;--check:#f0b429;--info:#6cb6ff;--code:#11151a}
-*{box-sizing:border-box}body{margin:0;font:14px/1.55 "Segoe UI",system-ui,sans-serif;background:var(--bg);color:var(--text)}
-a{color:var(--accent);text-decoration:none}a:hover{text-decoration:underline}
-#side{position:fixed;top:0;left:0;bottom:0;width:280px;background:var(--panel);border-right:1px solid var(--line);display:flex;flex-direction:column}
-#side header{padding:16px 16px 8px}#side h1{font-size:17px;margin:0}#side .sub{color:var(--muted);font-size:12px}
-#search{margin:8px 16px;padding:7px 10px;border:1px solid var(--line);border-radius:6px;background:var(--bg);color:var(--text)}
-#nav{overflow:auto;padding:0 8px 16px;flex:1}#nav a{display:block;padding:4px 10px;border-radius:5px;color:var(--text)}
-#nav a.on,#nav a:hover{background:var(--bg);text-decoration:none}#nav .grp{margin:12px 10px 4px;color:var(--muted);font-size:11px;text-transform:uppercase;letter-spacing:.06em}
-#main{margin-left:280px;padding:24px 36px;max-width:1400px}
-.page{display:none}.page.on{display:block}h2{margin-top:0;font-size:24px}h3{margin-top:28px;font-size:17px}
-.card{background:var(--panel);border:1px solid var(--line);border-radius:8px;padding:14px 18px;margin:12px 0}
-.stats{display:flex;gap:12px;flex-wrap:wrap}.stat{background:var(--panel);border:1px solid var(--line);border-radius:8px;padding:10px 16px;min-width:120px}
-.stat b{display:block;font-size:22px}.stat span{color:var(--muted);font-size:12px}
-table{border-collapse:collapse;width:100%;background:var(--panel)}th,td{border-bottom:1px solid var(--line);padding:6px 8px;text-align:left;vertical-align:top}
-th{color:var(--muted);font-weight:600;font-size:12px}td:first-child{white-space:nowrap}
-.sev{font-weight:700;font-size:12px}.WARN{color:var(--warn)}.CHECK{color:var(--check)}.INFO{color:var(--info)}
-pre{background:var(--code);border:1px solid var(--line);border-radius:6px;padding:10px;overflow:auto;font:12px/1.45 Consolas,monospace}
-details>summary{cursor:pointer;color:var(--accent);margin:8px 0}
-.dia{position:relative;background:var(--panel);border:1px solid var(--line);border-radius:8px;overflow:hidden;min-height:120px;cursor:grab}
+@font-face{font-family:'IBM Plex Sans';src:url(fonts/IBMPlexSans-Variable.ttf) format('truetype');font-weight:100 700}
+@font-face{font-family:'IBM Plex Sans Condensed';src:url(fonts/IBMPlexSansCondensed-Medium.ttf) format('truetype');font-weight:500}
+@font-face{font-family:'IBM Plex Sans Condensed';src:url(fonts/IBMPlexSansCondensed-SemiBold.ttf) format('truetype');font-weight:600}
+@font-face{font-family:'IBM Plex Mono';src:url(fonts/IBMPlexMono-Regular.ttf) format('truetype');font-weight:400}
+@font-face{font-family:'IBM Plex Mono';src:url(fonts/IBMPlexMono-Medium.ttf) format('truetype');font-weight:500}
+:root{--ground:#0D2742;--panel:#0A2036;--panel2:rgba(8,26,45,.85);--bar:#081A2D;--border:#3A6286;--inner:#2B4D6E;
+--ink:#8EC3EA;--text:#E8F1FA;--muted:#A9BFD6;--sel:#5FD0F2;--selfill:#183F66;--box:#10304F;--amber:#F2B544;--amberink:#0D2742;
+--gmaj:rgba(150,200,240,.07);--gmin:rgba(150,200,240,.03)}
+html.paper{--ground:#F3EFE4;--panel:#FBF8F1;--panel2:rgba(251,248,241,.92);--bar:#E6E0D0;--border:#8A9BB0;--inner:#B9C3CF;
+--ink:#1F4E79;--text:#1B2838;--muted:#56657A;--sel:#1F6FB2;--selfill:#DCE8F4;--box:#FFFFFF;--amber:#B8741A;--amberink:#FFFFFF;
+--gmaj:rgba(31,78,121,.08);--gmin:rgba(31,78,121,.035)}
+*{box-sizing:border-box}
+body{margin:0;color:var(--text);font:14px/1.55 'IBM Plex Sans','Segoe UI',sans-serif;background-color:var(--ground);
+background-image:linear-gradient(var(--gmaj) 1px,transparent 1px),linear-gradient(90deg,var(--gmaj) 1px,transparent 1px),
+linear-gradient(var(--gmin) 1px,transparent 1px),linear-gradient(90deg,var(--gmin) 1px,transparent 1px);
+background-size:80px 80px,80px 80px,16px 16px,16px 16px}
+a{color:var(--sel);text-decoration:none}a:hover{text-decoration:underline}
+.mono,code,pre,.crumb,.lbl,th,.chip,.tb{font-family:'IBM Plex Mono',Consolas,monospace}
+#top{position:fixed;top:0;left:0;right:0;height:46px;background:var(--bar);border-bottom:1px solid var(--border);display:flex;align-items:center;gap:14px;padding:0 16px;z-index:5}
+#top .mark{width:22px;height:22px;border:1.5px solid var(--ink);position:relative}
+#top .mark:before{content:'';position:absolute;left:4px;right:4px;top:9px;height:1.5px;background:var(--ink)}
+#top .mark:after{content:'';position:absolute;top:4px;bottom:4px;left:9px;width:1.5px;background:var(--ink)}
+#top .word{font:600 15px 'IBM Plex Sans Condensed','Segoe UI',sans-serif;letter-spacing:.22em;color:var(--text)}
+#top .proj{font:12px 'IBM Plex Mono',Consolas,monospace;color:var(--muted)}
+#top input{margin-left:auto;width:280px;background:var(--panel);border:1px solid var(--border);color:var(--text);padding:5px 8px;font:12px 'IBM Plex Mono',monospace}
+#top button,.btn{background:transparent;border:1px solid var(--border);color:var(--text);padding:5px 10px;font:12px 'IBM Plex Mono',monospace;cursor:pointer}
+.btn.primary{background:var(--amber);border-color:var(--amber);color:var(--amberink);font-weight:500}
+#side{position:fixed;top:46px;left:0;bottom:0;width:250px;background:var(--panel2);border-right:1px solid var(--border);overflow:auto;padding:12px 0}
+#side .grp{font:11px 'IBM Plex Mono',monospace;letter-spacing:.14em;color:var(--muted);margin:14px 16px 4px}
+#side a{display:block;padding:4px 16px;color:var(--text);font-size:13px}
+#side a.on{background:var(--ink);color:var(--ground)}#side a:hover{text-decoration:none;background:var(--selfill)}
+#side a.on:hover{background:var(--ink)}
+#main{margin:46px 0 0 250px;padding:30px 34px 40px}
+.page{display:none;max-width:1500px}.page.on{display:block}
+.crumb{font-size:11px;letter-spacing:.12em;color:var(--muted);text-transform:uppercase;margin-bottom:6px}
+.crumb a{color:var(--muted)}.crumb a:hover{color:var(--sel)}
+.lbl{font-size:11px;letter-spacing:.16em;color:var(--muted);text-transform:uppercase;margin:24px 0 8px;font-weight:500}
+h1,h2{font:600 28px/1.2 'IBM Plex Sans Condensed','Segoe UI',sans-serif;margin:4px 0 4px;letter-spacing:.01em}
+h3{font:600 17px 'IBM Plex Sans Condensed','Segoe UI',sans-serif;margin:22px 0 8px}
+.sub{color:var(--muted);font-family:'IBM Plex Mono',monospace;font-size:12px}
+.figs{display:grid;grid-template-columns:repeat(4,1fr);gap:0;border:1px solid var(--border);margin-top:14px;background:var(--panel2)}
+.fig{padding:12px 16px;border-right:1px solid var(--inner)}.fig:last-child{border-right:0}
+.fig b{display:block;font:600 30px 'IBM Plex Sans Condensed',sans-serif}.fig span{font:11px 'IBM Plex Mono',monospace;letter-spacing:.1em;color:var(--muted);text-transform:uppercase}
+.fig.amber b{color:var(--amber)}
+.row3{display:grid;grid-template-columns:260px 1fr 1fr;gap:20px;align-items:start}
+.cols{display:grid;grid-template-columns:minmax(0,1fr) 340px;gap:20px;align-items:start}
+.panel,.card{background:var(--panel2);border:1px solid var(--border);padding:14px 18px;margin:10px 0}
+ol.five{margin:0;padding-left:22px}ol.five li{margin:6px 0}
+.chip{display:inline-block;font-size:11px;letter-spacing:.08em;border:1px solid var(--ink);padding:0 6px;margin:0 4px 2px 0;color:var(--ink)}
+.chip.WARN,.chip.CHECK,.WARN,.CHECK{color:var(--amber);border-color:var(--amber)}.INFO{color:var(--ink)}
+.sev{font:500 11px 'IBM Plex Mono',monospace;letter-spacing:.08em}
+table{border-collapse:collapse;width:100%;background:var(--panel2);border:1px solid var(--border)}
+th,td{border-bottom:1px solid var(--inner);padding:6px 9px;text-align:left;vertical-align:top}th{color:var(--muted);font-size:11px;letter-spacing:.1em;text-transform:uppercase;font-weight:500}
+td:first-child{white-space:nowrap}
+pre{background:var(--panel);border:1px solid var(--inner);padding:10px;overflow:auto;font-size:12px;line-height:1.45}
+details>summary{cursor:pointer;color:var(--sel);margin:8px 0;font-family:'IBM Plex Mono',monospace;font-size:12px}
+.dia{position:relative;background:var(--panel2);border:1px solid var(--border);overflow:hidden;min-height:140px;cursor:grab}
 .dia .tools{position:absolute;right:8px;top:8px;z-index:2;display:flex;gap:4px}
-.dia .tools button,#theme{border:1px solid var(--line);background:var(--panel);color:var(--text);border-radius:5px;padding:2px 8px;cursor:pointer}
-.dia .mermaid{margin:0;padding:12px;background:none;border:0;overflow:visible}
-.note{color:var(--muted);font-size:12px}.filters label{margin-right:12px}
-#theme{margin:0 16px 8px}
+.dia .tools button{border:1px solid var(--border);background:var(--panel);color:var(--text);padding:1px 8px;cursor:pointer;font:11px 'IBM Plex Mono',monospace}
+.dia .mermaid{margin:0;padding:14px;background:none;border:0;overflow:visible}
+.note{color:var(--muted);font-size:12px}
+.never{border:1px solid var(--amber);color:var(--amber);padding:8px 12px;margin:10px 0;font-size:13px}
+.list a{display:inline-block;border:1px solid var(--ink);background:var(--box);color:var(--text);padding:4px 10px;margin:0 6px 6px 0;font-size:13px;cursor:pointer}
+.list a:hover,.list a.on{border-color:var(--sel);background:var(--selfill);text-decoration:none}
+#case-panel h3{margin-top:0}#case-panel ol{padding-left:20px;margin:6px 0}
+.tb{display:grid;grid-template-columns:2fr 2fr 1fr 1fr 1fr 1fr;border:1px solid var(--border);margin-top:30px;font-size:11px;background:var(--panel2)}
+.tb div{border-right:1px solid var(--inner);padding:5px 8px}.tb div:last-child{border-right:0}
+.tb small{display:block;color:var(--muted);letter-spacing:.12em;font-size:9px}
+.filters label{margin-right:14px;font-family:'IBM Plex Mono',monospace;font-size:12px}
+.legend{font-size:12px}.legend span{display:inline-block;width:26px;height:0;border-top:1.5px solid var(--ink);vertical-align:middle;margin-right:6px}
+.legend span.d{border-top-style:dashed}.legend i{display:inline-block;width:14px;height:10px;border:1.5px solid var(--ink);background:var(--box);margin-right:6px;vertical-align:middle}
+.legend i.d{border-style:dashed;background:transparent}
+span.mono{font-size:11px;color:var(--muted)}
 """
 
 JS = r"""
 const pages=[...document.querySelectorAll('.page')];
-function show(id){id=id||'overview';pages.forEach(p=>p.classList.toggle('on',p.id===id));
- document.querySelectorAll('#nav a').forEach(a=>a.classList.toggle('on',a.getAttribute('href')==='#'+id));
- const p=document.getElementById(id);if(p){render(p);window.scrollTo(0,0);}}
+function show(id){id=id||'home';if(!document.getElementById(id))id='home';pages.forEach(p=>p.classList.toggle('on',p.id===id));
+ document.querySelectorAll('#side a').forEach(a=>a.classList.toggle('on',a.getAttribute('href')==='#'+id));
+ const p=document.getElementById(id);render(p);window.scrollTo(0,0);}
 async function render(p){const ds=[...p.querySelectorAll('.mermaid:not([data-processed])')];
- if(!ds.length||!window.mermaid)return;try{await mermaid.run({nodes:ds});}catch(e){console.error(e);}
+ if(ds.length&&window.mermaid){try{await mermaid.run({nodes:ds});}catch(e){console.error(e);}}
  p.querySelectorAll('.dia').forEach(zoom);}
 function zoom(box){if(box.dataset.z)return;const g=box.querySelector('.mermaid svg');if(!g)return;box.dataset.z=1;let s=1,x=0,y=0,drag=null;
- const ap=()=>g.style.transform=`translate(${x}px,${y}px) scale(${s})`;
- box.addEventListener('wheel',e=>{if(!e.ctrlKey&&!e.altKey)return;e.preventDefault();s=Math.min(4,Math.max(.2,s*(e.deltaY<0?1.1:.9)));ap();},{passive:false});
- box.addEventListener('mousedown',e=>{if(e.target.closest('a,button'))return;drag=[e.clientX-x,e.clientY-y];box.style.cursor='grabbing'});
- window.addEventListener('mouseup',()=>{drag=null;box.style.cursor='grab'});
- window.addEventListener('mousemove',e=>{if(drag){x=e.clientX-drag[0];y=e.clientY-drag[1];ap();}});
  const vb=g.viewBox&&g.viewBox.baseVal,w=(vb&&vb.width)||g.getBoundingClientRect().width,h=(vb&&vb.height)||g.getBoundingClientRect().height;
  g.style.width=w+'px';g.style.height=h+'px';g.style.maxWidth='none';g.style.transformOrigin='0 0';
- const fit=Math.min(1,(box.clientWidth-30)/Math.max(w,1));box.style.height=Math.max(160,Math.min(h*fit+50,innerHeight*0.8))+'px';
- s=fit;ap();
+ const fit=Math.min(1,(box.clientWidth-30)/Math.max(w,1));box.style.height=Math.max(170,Math.min(h*fit+50,innerHeight*0.78))+'px';
+ const ap=()=>g.style.transform=`translate(${x}px,${y}px) scale(${s})`;s=fit;ap();
+ box.addEventListener('wheel',e=>{if(!e.ctrlKey&&!e.altKey)return;e.preventDefault();s=Math.min(4,Math.max(.15,s*(e.deltaY<0?1.1:.9)));ap();},{passive:false});
+ box.addEventListener('mousedown',e=>{if(e.target.closest('a,button,.node'))return;drag=[e.clientX-x,e.clientY-y];box.style.cursor='grabbing'});
+ window.addEventListener('mouseup',()=>{drag=null;box.style.cursor='grab'});
+ window.addEventListener('mousemove',e=>{if(drag){x=e.clientX-drag[0];y=e.clientY-drag[1];ap();}});
  const t=box.querySelector('.tools');t.innerHTML='<button>+</button><button>−</button><button>fit</button><button>1:1</button>';
  const b=t.querySelectorAll('button');b[0].onclick=()=>{s*=1.2;ap()};b[1].onclick=()=>{s/=1.2;ap()};
  b[2].onclick=()=>{s=fit;x=0;y=0;ap()};b[3].onclick=()=>{s=1;x=0;y=0;ap()};}
-document.getElementById('search').addEventListener('input',e=>{const q=e.target.value.toLowerCase();
- document.querySelectorAll('#nav a.vi').forEach(a=>a.style.display=a.textContent.toLowerCase().includes(q)?'':'none');});
-document.getElementById('search').addEventListener('keydown',e=>{if(e.key!=='Enter')return;const q=e.target.value.toLowerCase();if(!q)return;
+function showCase(sheet,id){const d=(CASES[sheet]||{})[id];if(!d)return;const p=document.querySelector('#'+sheet+' .case-panel');
+ p.innerHTML=`<div class="lbl">Message</div><h3>${d.title}</h3><div class="lbl">What it does</div><ol>${d.steps.map(s=>'<li>'+s+'</li>').join('')}</ol>`+
+ (d.touches.length?`<div class="lbl">Touches</div>${d.touches.map(t=>'<span class="chip">'+t+'</span>').join('')}`:'')+
+ `<div class="lbl">Sent by</div><div>${d.sent_by.join('<br>')||'<span class=note>nothing sends it as a constant</span>'}</div>`+
+ `<p><a href="#${d.logic}">Open its logic &gt;</a></p>`;
+ document.querySelectorAll('#'+sheet+' .list a').forEach(a=>a.classList.toggle('on',a.dataset.id===id));}
+document.getElementById('q').addEventListener('input',e=>{const q=e.target.value.toLowerCase();
+ document.querySelectorAll('#side a.vi').forEach(a=>a.style.display=a.textContent.toLowerCase().includes(q)?'':'none');});
+document.getElementById('q').addEventListener('keydown',e=>{if(e.key!=='Enter')return;const q=e.target.value.toLowerCase();if(!q)return;
  const hits=pages.filter(p=>p.id!=='search'&&p.textContent.toLowerCase().includes(q));
  document.getElementById('hits').innerHTML=hits.length?hits.map(p=>`<li><a href="#${p.id}">${p.dataset.title}</a></li>`).join(''):'<li>No match.</li>';
- document.getElementById('q').textContent=e.target.value;location.hash='search';});
+ document.getElementById('qq').textContent=e.target.value;location.hash='search';});
 document.querySelectorAll('.filters input').forEach(cb=>cb.addEventListener('change',()=>{const on=[...document.querySelectorAll('.filters input:checked')].map(c=>c.value);
  document.querySelectorAll('#issues tbody tr').forEach(r=>r.style.display=on.includes(r.dataset.sev)?'':'none');}));
-document.getElementById('theme').onclick=()=>{localStorage.setItem('vidocs-theme',document.documentElement.classList.contains('dark')?'light':'dark');location.reload();};
+document.getElementById('theme').onclick=()=>{localStorage.setItem('vidocs-theme',document.documentElement.classList.contains('paper')?'dark':'paper');location.reload();};
 window.addEventListener('hashchange',()=>show(location.hash.slice(1)));
-const dark=document.documentElement.classList.contains('dark');
-if(window.mermaid){mermaid.initialize({startOnLoad:false,securityLevel:'loose',theme:dark?'dark':'default',maxTextSize:2000000,maxEdges:20000,flowchart:{htmlLabels:true,useMaxWidth:false}});}
-show(location.hash.slice(1));
+const paper=document.documentElement.classList.contains('paper'),css=getComputedStyle(document.documentElement),v=n=>css.getPropertyValue(n).trim();
+if(window.mermaid){mermaid.initialize({startOnLoad:false,securityLevel:'loose',theme:'base',maxTextSize:2000000,maxEdges:20000,
+ themeVariables:{fontFamily:"'IBM Plex Mono',Consolas,monospace",fontSize:'13px',background:'transparent',primaryColor:v('--box'),primaryBorderColor:v('--ink'),
+ primaryTextColor:v('--text'),lineColor:v('--ink'),secondaryColor:v('--panel'),tertiaryColor:v('--panel'),edgeLabelBackground:v('--ground'),
+ clusterBkg:'transparent',clusterBorder:v('--border'),actorBkg:v('--box'),actorBorder:v('--ink'),actorTextColor:v('--text'),signalColor:v('--ink'),
+ signalTextColor:v('--text'),noteBkgColor:v('--panel'),noteTextColor:v('--amber'),noteBorderColor:v('--amber'),labelBoxBkgColor:v('--box'),sequenceNumberColor:v('--ground')},
+ flowchart:{htmlLabels:true,useMaxWidth:false,curve:'step',nodeSpacing:46,rankSpacing:70,padding:14}});}
+(document.fonts?document.fonts.ready:Promise.resolve()).then(()=>show(location.hash.slice(1)));  // measure text with the real font
 """
+
+
+MERMAID_CLASSES = ("\n  classDef loop stroke-width:1.5px"            # colours come from the theme variables
+                   "\n  classDef ext fill:none,stroke-width:1.5px,stroke-dasharray:6 4")
 
 
 def dia(code, note=""):
     if not code:
         return '<p class="note">Nothing to draw.</p>'
+    if code.startswith("flowchart"):
+        code += MERMAID_CLASSES
     return (f'<div class="dia"><div class="tools"></div><pre class="mermaid">{esc(code)}</pre></div>'
             + (f'<p class="note">{esc(note)}</p>' if note else '')
-            + '<p class="note">Drag to pan, Ctrl+wheel or the buttons to zoom. Click a VI to open its page.</p>')
+            + '<p class="note">Drag to pan · Ctrl + wheel or the buttons to zoom · click a box to go deeper.</p>')
 
 
 def sev_of(c):
     return c[:5].strip()
 
 
+def crumb(*parts):
+    """Breadcrumb from (title, page id) pairs; the last one is the current sheet."""
+    bits = [f'<a href="#{pid}">{esc(t)}</a>' if pid else esc(t) for t, pid in parts[:-1]]
+    return '<div class="crumb">' + " &gt; ".join(bits + [esc(parts[-1][0])]) + "</div>"
+
+
 def write_html(doc, folder):
-    title = f"{doc.name[doc.roots[0]] if doc.roots else 'VI'} documentation"
-    nav = ['<a href="#overview">Overview</a>', '<a href="#architecture">Architecture</a>',
-           '<a href="#flows">Flows</a>', '<a href="#grpc">gRPC</a>', '<a href="#issues">Issues</a>',
-           '<div class="grp">VIs</div>']
-    nav += [f'<a class="vi" href="#{doc.page[k]}">{esc(doc.name[k])}</a>' for k in
-            sorted(doc.keys, key=lambda k: doc.name[k].lower())]
-    pages = [safe_page(f, doc, pid) for f, pid in ((page_overview, "overview"), (page_architecture, "architecture"),
-                                                  (page_flows, "flows"), (page_grpc, "grpc"), (page_issues, "issues"))]
-    pages.append('<section class="page" id="search" data-title="Search"><h2>Search: <span id="q"></span></h2><ul id="hits"></ul></section>')
-    pages += [safe_page(page_vi, doc, doc.page[k], k) for k in doc.keys]
-    out = f"""<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><title>{esc(title)}</title>
+    sh = Sheets(doc)
+    project = os.path.splitext(doc.name[doc.roots[0]])[0] if doc.roots else "VI"
+    date = __import__("datetime").date.today().isoformat()
+    pages, cases = [], {}
+    pages.append(("home", "Home", "Project home", safe_sheet(sheet_home, doc, sh, "home")))
+    pages.append(("map", "System map", "System map", safe_sheet(sheet_map, doc, sh, "map")))
+    for x in sh.loops:
+        html, data, extra = safe_sheet(sheet_loop, doc, sh, x["sheet"], x)
+        pages.append((x["sheet"], x["name"], f'{x["name"]} · level 2', html))
+        cases[x["sheet"]] = data
+        pages += extra
+    for f, pid, title in ((page_issues, "issues", "Issues"), (page_grpc, "grpc", "gRPC"),
+                          (page_architecture, "architecture", "Architecture details"), (page_flows, "flows", "All flows")):
+        pages.append((pid, title, title, safe_page(f, doc, pid)))
+    pages += [(doc.page[k], doc.name[k], doc.name[k], safe_page(page_vi, doc, doc.page[k], k)) for k in doc.keys]
+    total = len(pages)
+    body = []
+    for n, (pid, title, tbtitle, html) in enumerate(pages, 1):
+        tb = (f'<div class="tb"><div><small>PROJECT</small>{esc(project)}</div><div><small>TITLE</small>{esc(tbtitle)}</div>'
+              f'<div><small>DRAWN BY</small>{esc(V.AUTHOR)}</div><div><small>REV</small>{esc(V.VERSION.rsplit(".", 1)[0])}</div>'
+              f'<div><small>SHEET</small>{n} / {total}</div><div><small>DATE</small>{date}</div></div>')
+        if 'class="crumb"' not in html[:600]:                # reference pages: add a breadcrumb
+            j = html.find(">") + 1
+            html = html[:j] + crumb(("Home", "home"), (title, "")) + html[j:]
+        i = html.rfind("</section>")
+        body.append(html[:i] + tb + html[i:] if i >= 0 else html)
+    body.append('<section class="page" id="search" data-title="Search"><div class="crumb"><a href="#home">Home</a> &gt; Search</div>'
+                '<h2>Search: <span id="qq"></span></h2><ul id="hits"></ul></section>')
+    nav = ['<div class="grp">OVERVIEW</div><a href="#home">Home</a><a href="#map">System map</a>',
+           '<div class="grp">LOOPS</div>'] + [f'<a href="#{x["sheet"]}">{esc(x["name"])}</a>' for x in sh.loops]
+    nav += ['<div class="grp">REVIEW</div><a href="#issues">Issues</a><a href="#grpc">gRPC</a>',
+            '<div class="grp">REFERENCE</div><a href="#architecture">Architecture details</a><a href="#flows">All flows</a>',
+            '<div class="grp">ALL VIS</div>']
+    nav += [f'<a class="vi" href="#{doc.page[k]}">{esc(doc.name[k])}</a>' for k in sorted(doc.keys, key=lambda k: doc.name[k].lower())]
+    out = f"""<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><title>{esc(project)} · design notes</title>
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<script>if((localStorage.getItem('vidocs-theme')||(matchMedia('(prefers-color-scheme: dark)').matches?'dark':'light'))==='dark')document.documentElement.classList.add('dark');</script>
+<script>if(localStorage.getItem('vidocs-theme')==='paper')document.documentElement.classList.add('paper');</script>
 <style>{CSS}</style><script src="{MERMAID}"></script></head><body>
-<nav id="side"><header><h1>{esc(title)}</h1><div class="sub">{esc(doc.data.get('app', ''))} · {V.CREDIT}</div></header>
-<input id="search" placeholder="Filter VIs, Enter = search all pages"><button id="theme">Light / dark</button>
-<div id="nav">{''.join(nav)}</div></nav><main id="main">{''.join(pages)}</main><script>{JS}</script></body></html>"""
+<header id="top"><div class="mark"></div><div class="word">VI EXPORTER</div><div class="proj">{esc(project)} · {esc(doc.data.get('app', ''))}</div>
+<input id="q" placeholder="filter VIs · Enter searches every sheet"><button id="theme">dark / paper</button></header>
+<nav id="side">{''.join(nav)}</nav><main id="main">{''.join(body)}</main>
+<script>const CASES={json.dumps(cases)};</script><script>{JS}</script></body></html>"""
     os.makedirs(folder, exist_ok=True)
     path = os.path.join(folder, "index.html")
     with open(path, "w", encoding="utf-8") as f:
@@ -692,7 +1099,22 @@ def write_html(doc, folder):
     js = mermaid_js()
     if js:
         shutil.copyfile(js, os.path.join(folder, MERMAID))
+    os.makedirs(os.path.join(folder, "fonts"), exist_ok=True)
+    for name in FONT_FILES:
+        src = vendor_file(name)
+        if src:
+            shutil.copyfile(src, os.path.join(folder, "fonts", name))
     return path
+
+
+def safe_sheet(fn, doc, sh, pid, *args):
+    """A sheet; if building it fails, a sheet that says so (and empty extras)."""
+    try:
+        return fn(doc, sh, *args)
+    except Exception as e:
+        html = (f'<section class="page" id="{pid}" data-title="{esc(pid)}"><h2>{esc(pid)}</h2>'
+                f'<p class="WARN">This sheet could not be built: {esc(type(e).__name__)}: {esc(e)}</p></section>')
+        return (html, {}, []) if args else html
 
 
 def safe_page(fn, doc, pid, *args):
@@ -705,20 +1127,126 @@ def safe_page(fn, doc, pid, *args):
                 f'<p class="WARN">This page could not be built: {esc(type(e).__name__)}: {esc(e)}</p></section>')
 
 
-def page_overview(doc):
-    nodes = sum(sum(1 for o in doc.model(k).objs if o.tag and not o.is_structure) for k in doc.keys if doc.model(k))
+def top_issues(doc, n=5):
+    rows = [(k, c) for k, c in doc.all_checks() if sev_of(c) in ("WARN", "CHECK")]
+    rows.sort(key=lambda r: sev_of(r[1]) != "WARN")
+    return rows[:n]
+
+
+def sheet_home(doc, sh):
     sev = Counter(sev_of(c) for _, c in doc.all_checks())
-    stats = [("VIs", len(doc.keys)), ("nodes", nodes), ("parallel loops", len(doc.loops)),
-             ("WARN", sev.get("WARN", 0)), ("CHECK", sev.get("CHECK", 0)), ("errors", len(doc.ctx.errors))]
-    cg, cut = call_graph(doc)
-    mg, ngroups = module_graph(doc)
-    return f"""<section class="page" id="overview" data-title="Overview"><h2>Overview</h2>
-<div class="stats">{''.join(f'<div class="stat"><b>{v}</b><span>{esc(n)}</span></div>' for n, v in stats)}</div>
-<h3>What the application does</h3><div class="card"><ul>{''.join(f'<li>{esc(x)}</li>' for x in doc.summary())}</ul>
-<p class="note">Inferred from VI names, descriptions, front panels, messages and the nodes used.</p></div>
-<h3>Top-level VI{'s' if len(doc.roots) > 1 else ''}</h3><p>{', '.join(doc.link(k) for k in doc.roots)}</p>
-<h3>Call tree</h3>{dia(cg, 'Only the first levels are drawn (large hierarchy).' if cut else '')}
-<h3>Modules (folders)</h3>{dia(mg) if ngroups > 1 else '<p class="note">All VIs are in one folder.</p>'}</section>"""
+    chans = [c for c in doc.comm if not c["name"].startswith(("?", "("))]
+    msgs = len({m for c in chans for s in c["senders"] for m in s["messages"]})
+    root = doc.name[doc.roots[0]] if doc.roots else "?"
+    figs = [(len(doc.keys), "VIs", ""), (len(sh.loops), "loops in parallel", ""),
+            (f"{msgs} · {len(chans)}", "messages · channels", ""),
+            (sev.get("WARN", 0) + sev.get("CHECK", 0), f"to look at ({sev.get('WARN', 0)} warnings)", "amber")]
+    issues = "".join(f'<li><span class="chip {sev_of(c)}">{sev_of(c)}</span> {esc(c[5:].strip()[:160])}'
+                     f'{" <span class=note>· " + doc.link(k) + "</span>" if k else ""}</li>' for k, c in top_issues(doc)) \
+        or "<li>Nothing flagged.</li>"
+    return f"""<section class="page" id="home" data-title="Home"><div class="crumb">Home</div>
+<div class="lbl">Sheet 1 · project home</div><h1>{esc(os.path.splitext(root)[0])}</h1>
+<div class="sub">{esc(root)} and {len(doc.keys) - 1} subVIs · exported {esc(doc.data.get('app', ''))}</div>
+<div class="figs">{''.join(f'<div class="fig {c}"><b>{v}</b><span>{esc(t)}</span></div>' for v, t, c in figs)}</div>
+<div class="cols"><div><div class="lbl">How it works, in five lines</div><div class="panel"><ol class="five">
+{''.join(f'<li>{esc(x)}</li>' for x in sh.five_lines()) or '<li>No parallel loops found.</li>'}</ol></div>
+<p><a class="btn primary" href="#map">Open the system map →</a> <a class="btn" href="#issues">All issues</a> <a class="btn" href="#architecture">Architecture details</a></p></div>
+<div><div class="lbl">Worth a look</div><div class="panel"><ul style="padding-left:18px;margin:0">{issues}</ul></div>
+<div class="lbl">Also in these notes</div><div class="panel note">Every VI has a reference page with its inputs, outputs, logic block diagram and checks (left panel, ALL VIS). Use dark / paper at the top right to switch the theme.</div></div></div></section>"""
+
+
+def sheet_map(doc, sh):
+    plain = [f'{len(sh.loops)} loop{"s" if len(sh.loops) != 1 else ""} run at the same time.']
+    for x in sh.loops[:3]:
+        plain.append(f'The {_lower(x["name"])} {_lower(x["line"])}')
+    watch = "".join(f'<li><span class="chip {sev_of(c)}">{sev_of(c)}</span> {esc(c[5:].strip()[:120])}</li>'
+                    for _, c in top_issues(doc, 3)) or "<li>Nothing flagged.</li>"
+    return f"""<section class="page" id="map" data-title="System map">{crumb(("Home", "home"), ("System map", ""))}
+<div class="lbl">Sheet 2 · system map · level 1</div><h2>What runs, and how the parts talk</h2>
+{dia(sh.map_chart())}<div class="row3"><div>
+<div class="lbl">Legend</div><div class="panel legend"><div><i></i>a loop (click to open it)</div><div><i class="d"></i>outside the program</div>
+<div><span></span>queue, notifier or event</div><div><span class="d"></span>hardware, files, operator</div></div></div>
+<div><div class="lbl">In plain words</div><div class="panel">{' '.join(esc(p) for p in plain)}</div>
+</div><div><div class="lbl">Watch for</div><div class="panel"><ul style="padding-left:18px;margin:0">{watch}</ul></div></div></div></section>"""
+
+
+def sheet_loop(doc, sh, x):
+    chart, cases, operator, never = sh.loop_detail(x)
+    extra, data = [], {}
+    crumbs = (("Home", "home"), ("System map", "map"), (x["name"], ""))
+    body = [f'<section class="page" id="{x["sheet"]}" data-title="{esc(x["name"])}">{crumb(*crumbs)}',
+            f'<div class="lbl">Sheet · inside a loop · level 2</div><h2>{esc(x["name"])}</h2>',
+            f'<div class="sub">{esc(x["vi"])} {esc(x["tag"])} · {esc(x["paced"])}</div><p>{esc(x["line"])}</p>']
+    if cases:
+        body.append('<div class="cols"><div>')
+        if chart:
+            body.append('<div class="lbl">Main path · which message queues which next</div>' + dia(chart))
+        if operator:
+            body.append('<div class="lbl">Also handled, when the operator or another loop asks</div><div class="list">' +
+                        "".join(f'<a data-id="{c["id"]}" onclick="showCase(\'{x["sheet"]}\',\'{c["id"]}\')">{esc(c["title"])}</a>'
+                                for c in operator) + "</div>")
+        if never:
+            body.append('<div class="never">NEVER SENT · ' + ", ".join(esc(c["title"]) for c in never) +
+                        ' · no part of the exported code sends these as a constant (dead code, or the name is built at run time).</div>')
+        body.append('</div><div><div class="panel case-panel" id="case-panel"><div class="lbl">Message</div>'
+                    '<p class="note">Click a message box or button to see what it does.</p></div></div></div>')
+        s = sh._case_struct.get(x["id"])
+        for c in cases:
+            data[c["id"]] = {"title": esc(c["title"]), "steps": [esc(t) for t in c["steps"]] or ["(empty case)"],
+                             "touches": c["touches"], "sent_by": [esc(t) for t in dict.fromkeys(c["sent_by"])],
+                             "logic": c["logic"]}
+            extra.append((c["logic"], c["title"], f'{x["name"]} · {c["title"]}',
+                          safe_page(sheet_case, doc, c["logic"], c["logic"], sh, x, c, s)))
+    else:
+        body.append('<div class="lbl">One pass of the loop</div>' + dia(chart))
+        if x["id"] != "G":
+            body.append(f'<p><a href="#{doc.page[x["key"]]}">Open the logic of {esc(x["vi"])} &gt;</a></p>')
+    body.append("</section>")
+    return "".join(body), data, extra
+
+
+def _case_outline(doc, k, s, i):
+    """The exporter's outline lines for one frame of structure s."""
+    lines = V.outline(doc.model(k), doc.ctx.describer(k))
+    title = "[" + V.frame_title(s, i) + "]"
+    start = next((n for n, ln in enumerate(lines) if ln.strip().startswith(s.tag + " ")), None)
+    if start is None:
+        return ""
+    n = next((n for n in range(start, len(lines)) if lines[n].strip() == title), None)
+    if n is None:
+        return ""
+    ind = len(lines[n]) - len(lines[n].lstrip())
+    out = [lines[n]]
+    for ln in lines[n + 1:]:
+        if len(ln) - len(ln.lstrip()) <= ind and ln.strip():
+            break
+        out.append(ln)
+    return "\n".join(x[ind:] for x in out)
+
+
+def sheet_case(doc, pid, sh, x, c, s):
+    k = x["key"]
+    crumbs = (("Home", "home"), ("System map", "map"), (x["name"], x["sheet"]), (c["title"], ""))
+    chart, io, raw = "", "", ""
+    if s is not None and c["index"] < len(s.frames):
+        chart = Logic(doc, k).chart_frame(s, c["index"], f'"{c["title"]}" arrives')
+        raw = _case_outline(doc, k, s, c["index"])
+        ins, outs = [], []
+        for ln in raw.split("\n")[1:]:
+            m = re.match(r"\s*(.+?) -> (.+?)\s+<([^<>]+)>\s*$", ln)
+            if not m:
+                continue
+            if m.group(1).startswith(('"', "SR ")) or " (per element" in m.group(1):
+                ins.append(f"{m.group(1)}  <{m.group(3)}>")
+            if m.group(2).startswith(('"', "SR ")) or " out " in m.group(2):
+                outs.append(f"{m.group(2)}  <{m.group(3)}>")
+        io = ('<div class="lbl">Data in</div><pre>' + esc("\n".join(dict.fromkeys(ins)) or "none") + '</pre>'
+              '<div class="lbl">Data out</div><pre>' + esc("\n".join(dict.fromkeys(outs)) or "none") + '</pre>')
+    return (f'<section class="page" id="{pid}" data-title="{esc(c["title"])}">{crumb(*crumbs)}'
+            f'<div class="lbl">Sheet · one step\'s logic · level 3</div><h2>{esc(c["title"])}</h2>'
+            f'<div class="sub">{esc(x["vi"])} · {esc(x["name"])} · {esc(c["raw"])}</div>'
+            f'<div class="cols"><div>{dia(chart)}<p><a href="#{doc.page[k]}">Full reference page of {esc(x["vi"])} &gt;</a></p></div>'
+            f'<div>{io}<div class="lbl">For reviewers · raw outline</div><pre>{esc(raw) or "not found"}</pre></div></div></section>')
 
 
 def page_architecture(doc):
@@ -728,6 +1256,8 @@ def page_architecture(doc):
                     f'<td>{esc(x["rate"])}</td><td>{esc("; ".join(f"{k}: {V._short(v, 2)}" for k, v in x["work"].items() if k not in ("opens", "closes")))}</td></tr>'
                     for x in doc.loops) or '<tr><td colspan="5">No While Loops.</td></tr>'
     cg, any_ = comm_graph(doc)
+    cg2, cut = call_graph(doc)
+    mg, ngroups = module_graph(doc)
     chans = ''.join(f'<tr><td>{esc(c["kind"])}</td><td>{esc(c["name"])}</td><td>{len(c["senders"])}</td>'
                     f'<td>{len(c["receivers"])}</td><td>{esc(V._short(c["created"], 1))}</td></tr>' for c in doc.comm)
     return f"""<section class="page" id="architecture" data-title="Architecture"><h2>Architectural design</h2>
@@ -735,6 +1265,8 @@ def page_architecture(doc):
 <h3>Parallel loops</h3><table><tr><th>VI</th><th>Loop</th><th>Role</th><th>Pace</th><th>Every iteration</th></tr>{loops}</table>
 <h3>Communication between loops</h3>{dia(cg) if any_ else '<p class="note">No queues, notifiers, user events or gRPC links found.</p>'}
 <details><summary>All channels ({len(doc.comm)})</summary><table><tr><th>Kind</th><th>Name</th><th>Send points</th><th>Receive points</th><th>Created</th></tr>{chans}</table></details>
+<h3>Call tree</h3>{dia(cg2, 'Only the first levels are drawn (large hierarchy).' if cut else '')}
+<h3>Modules (folders)</h3>{dia(mg) if ngroups > 1 else '<p class="note">All VIs are in one folder.</p>'}
 </section>"""
 
 

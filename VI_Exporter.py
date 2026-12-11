@@ -3383,16 +3383,42 @@ def tree_entries(results, ctx):
     return tree
 
 
-THEMES = {
-    "light": {"bg": "#f4f6f9", "panel": "#ffffff", "text": "#1d2330", "muted": "#5d6675", "line": "#dde1e7",
-              "accent": "#1f6feb", "accent_fg": "#ffffff", "head": "#1b2433", "head_fg": "#ffffff",
-              "warn": "#c62828", "check": "#a35f00", "info": "#1565c0", "tag": "#7b3fbf", "str": "#2e7d32",
-              "type": "#6b7280", "frame": "#00796b", "sel": "#cfe0ff", "hit": "#ffe58a"},
-    "dark": {"bg": "#14171c", "panel": "#1b1f26", "text": "#e6e9ee", "muted": "#9aa3b0", "line": "#2c323c",
-             "accent": "#58a6ff", "accent_fg": "#0b1220", "head": "#0d1117", "head_fg": "#e6e9ee",
-             "warn": "#ff6b6b", "check": "#f0b429", "info": "#6cb6ff", "tag": "#c792ea", "str": "#a5d6a7",
-             "type": "#8b95a5", "frame": "#4dd0c4", "sel": "#2b3a55", "hit": "#6b5a12"},
+THEMES = {      # blueprint (dark, default) and drawing paper
+    "dark": {"bg": "#0D2742", "panel": "#0A2036", "side": "#0B2239", "text": "#E8F1FA", "muted": "#A9BFD6",
+             "line": "#3A6286", "inner": "#2B4D6E", "ink": "#8EC3EA", "box": "#10304F", "accent": "#5FD0F2",
+             "accent_fg": "#0D2742", "amber": "#F2B544", "head": "#081A2D", "head_fg": "#E8F1FA",
+             "warn": "#F2B544", "check": "#F2B544", "info": "#8EC3EA", "tag": "#5FD0F2", "str": "#B9E0A5",
+             "type": "#7F9CB8", "frame": "#8EC3EA", "sel": "#183F66", "hit": "#6B5A12"},
+    "paper": {"bg": "#F3EFE4", "panel": "#FBF8F1", "side": "#EDE7D8", "text": "#1B2838", "muted": "#56657A",
+              "line": "#8A9BB0", "inner": "#B9C3CF", "ink": "#1F4E79", "box": "#FFFFFF", "accent": "#1F6FB2",
+              "accent_fg": "#FFFFFF", "amber": "#B8741A", "head": "#E6E0D0", "head_fg": "#1B2838",
+              "warn": "#B8741A", "check": "#B8741A", "info": "#1F4E79", "tag": "#1F6FB2", "str": "#3D6B2A",
+              "type": "#6B7A8C", "frame": "#1F4E79", "sel": "#DCE8F4", "hit": "#F5DC8A"},
 }
+SIDEBAR = [("PROJECT", [("home", "Home"), ("run", "Run an export")]),
+           ("UNDERSTAND", [("map", "System map"), ("loops", "Loops"), ("comm", "Messages and queues"),
+                           ("explorer", "All VIs"), ("grpc", "gRPC")]),
+           ("REVIEW", [("checks", "Checks"), ("docs", "Export documentation")])]
+
+
+def load_fonts():
+    """IBM Plex (bundled, OFL) for this process only; returns (sans, condensed, mono) family names."""
+    fams = ("IBM Plex Sans", "IBM Plex Sans Condensed", "IBM Plex Mono")
+    if sys.platform == "win32":
+        try:
+            import ctypes
+            for d in (app_dir(), getattr(sys, "_MEIPASS", "")):
+                fd = os.path.join(d, "vendor", "fonts")
+                if d and os.path.isdir(fd):
+                    for f in os.listdir(fd):
+                        if f.lower().endswith(".ttf"):
+                            ctypes.windll.gdi32.AddFontResourceExW(os.path.join(fd, f), 0x10, 0)   # FR_PRIVATE
+                    break
+        except Exception:
+            pass
+    return fams
+
+
 HIGHLIGHT = [("warn", r"^\s*WARN\b.*$"), ("check", r"^\s*CHECK\b.*$"), ("info", r"^\s*INFO\b.*$"),
              ("head", r"^(VI: .*|[A-Z][A-Z ]{3,}[A-Z](  .*)?|READ ME FIRST)$"), ("frame", r"\[(case|event|frame)[^\]]*\]"),
              ("tag", r"#\d+"), ("str", r'"[^"\n]*"'), ("type", r"<[^<>\n]+>\s*$")]
@@ -3402,17 +3428,35 @@ def gui():
     import tkinter as tk
     import webbrowser
     from tkinter import filedialog, messagebox, ttk
+    FAM = load_fonts()
+
+    class Pages(tk.Frame):
+        """Stacked pages chosen from the sidebar (replaces a notebook's tabs)."""
+
+        def __init__(self, master, on_change):
+            super().__init__(master)
+            self.frames, self.current, self.on_change = {}, "", on_change
+
+        def add(self, frame, key):
+            frame.place(in_=self, x=0, y=0, relwidth=1, relheight=1)
+            self.frames[key] = frame
+
+        def select(self, key):
+            if key in self.frames:
+                self.frames[key].tkraise()
+                self.current = key
+                self.on_change(key)
 
     class App(tk.Tk):
         def __init__(self):
             super().__init__()
             self.title(f"{APP}  -  {CREDIT}")
-            self.geometry("1320x820")
+            self.geometry(f"1360x{min(860, self.winfo_screenheight() - 90)}")
             self.minsize(1000, 600)
             self.cfg = load_cfg()
             self.q = queue.Queue()
             self.results, self.errors, self.entries, self.ctx, self.ov = {}, {}, [], None, ""
-            self.json_path, self.docs_path, self.running = "", "", False
+            self.json_path, self.docs_path, self.running, self.pending_page = "", "", False, ""
             saved = self.cfg.get("helpers", "")
             self.helpers = tk.StringVar(value=find_helpers(saved if saved and os.path.exists(saved) else ""))
             self.target = tk.StringVar(value=self.cfg.get("target", ""))
@@ -3421,7 +3465,16 @@ def gui():
             self.skip_lib = tk.BooleanVar(value=self.cfg.get("skip_lib", True))
             self.auto_docs = tk.BooleanVar(value=self.cfg.get("auto_docs", True))
             self.font_size = tk.IntVar(value=self.cfg.get("font_size", 11))
-            self.theme = self.cfg.get("theme", "light")
+            self.theme = {"light": "paper"}.get(self.cfg.get("theme", "dark"), self.cfg.get("theme", "dark"))
+            if self.theme not in THEMES:
+                self.theme = "dark"
+            import tkinter.font as tkfont
+            have = set(tkfont.families(self))
+            self.f_sans = FAM[0] if FAM[0] in have else "Segoe UI"
+            self.f_cond = next((f for f in (FAM[1], FAM[1] + " SemiBol", FAM[1] + " SemiBold", FAM[1] + " Medium")
+                                if f in have), "Segoe UI Semibold")      # GDI names each weight as its own family
+            self.f_mono = FAM[2] if FAM[2] in have else "Consolas"
+            self.last_run = self.cfg.get("last_run", "")
             self.status = tk.StringVar(value="Pick a target VI or folder and press Run, or open an existing export.")
             self.style = ttk.Style(self)
             self.style.theme_use("clam")
@@ -3434,30 +3487,190 @@ def gui():
         # ---------------- layout
         def _build(self):
             self._menu()
-            self.header = tk.Frame(self, height=58)
-            self.header.pack(fill="x")
-            self.h_title = tk.Label(self.header, text=APP, font=("Segoe UI Semibold", 17))
-            self.h_title.pack(side="left", padx=(18, 8), pady=10)
-            self.h_sub = tk.Label(self.header, text="LabVIEW code reviewer and documentation generator",
-                                  font=("Segoe UI", 10))
-            self.h_sub.pack(side="left", pady=(14, 8))
-            self.h_credit = tk.Label(self.header, text=f"{CREDIT}  |  v{VERSION}", font=("Segoe UI", 10))
-            self.h_credit.pack(side="right", padx=18)
-            ttk.Button(self.header, text="Light / dark", command=self._toggle_theme,
-                       style="Head.TButton").pack(side="right", padx=4)
-            self.nb = ttk.Notebook(self)
-            self.nb.pack(fill="both", expand=True, padx=10, pady=(8, 0))
-            self._tab_run()
-            self._tab_explorer()
-            self._tab_checks()
-            self.comm_text = self._text_tab("Communication")
-            self.grpc_text = self._text_tab("gRPC")
-            self._tab_docs()
-            bar = ttk.Frame(self, style="Bar.TFrame", padding=(10, 4))
+            self.top = tk.Frame(self, height=48)
+            self.top.pack(fill="x")
+            self.top.pack_propagate(False)
+            self.mark = tk.Canvas(self.top, width=26, height=26, highlightthickness=0)
+            self.mark.pack(side="left", padx=(16, 10))
+            self.word = tk.Label(self.top, text="V I   E X P O R T E R")
+            self.word.pack(side="left")
+            self.menu_btns = []
+            for name in ("File", "Run", "View", "Help"):
+                b = tk.Label(self.top, text=name, padx=10, cursor="hand2")
+                b.pack(side="left", padx=(18 if name == "File" else 0, 0))
+                b.bind("<Button-1>", lambda e, n=name, w=b: self.menus[n].tk_popup(w.winfo_rootx(), w.winfo_rooty() + w.winfo_height()))
+                self.menu_btns.append(b)
+            self.theme_btn = tk.Label(self.top, text="dark / paper", padx=10, pady=3, cursor="hand2")
+            self.theme_btn.pack(side="right", padx=16)
+            self.theme_btn.bind("<Button-1>", lambda e: self._toggle_theme())
+            self.path_lbl = tk.Label(self.top, textvariable=self.target)
+            self.path_lbl.pack(side="right", padx=8)
+            self.top_line = tk.Frame(self, height=1)
+            self.top_line.pack(fill="x")
+            bar = tk.Frame(self)
             bar.pack(fill="x", side="bottom")
-            ttk.Label(bar, textvariable=self.status, style="Bar.TLabel").pack(side="left")
+            self.statusbar = bar
+            self.status_lbl = tk.Label(bar, textvariable=self.status, anchor="w", padx=12, pady=4)
+            self.status_lbl.pack(side="left", fill="x", expand=True)
             self.prog = ttk.Progressbar(bar, mode="indeterminate", length=180)
-            self.prog.pack(side="right")
+            self.prog.pack(side="right", padx=10)
+            body = tk.Frame(self)
+            body.pack(fill="both", expand=True)
+            self.body = body
+            self.side = tk.Frame(body, width=232)
+            self.side.pack(side="left", fill="y")
+            self.side.pack_propagate(False)
+            self.side_line = tk.Frame(body, width=1)
+            self.side_line.pack(side="left", fill="y")
+            self.nb = Pages(body, self._page_changed)
+            self.nb.pack(side="left", fill="both", expand=True, padx=18, pady=14)
+            self.nav = {}
+            self.nav_heads = []
+            for grp, items in SIDEBAR:
+                h = tk.Label(self.side, text=" ".join(grp), anchor="w", padx=16)
+                h.pack(fill="x", pady=(16, 4))
+                self.nav_heads.append(h)
+                for key, text in items:
+                    w = tk.Label(self.side, text=text, anchor="w", padx=16, pady=4, cursor="hand2")
+                    w.pack(fill="x")
+                    w.bind("<Button-1>", lambda e, k=key: self.nb.select(k))
+                    self.nav[key] = w
+            self.tblock = tk.Frame(self.side)
+            self.tblock.pack(side="bottom", fill="x", padx=10, pady=12)
+            self.tb_cells = []
+            for i, (lab_, val) in enumerate((("DRAWN BY", AUTHOR), ("REV", VERSION.rsplit(".", 1)[0]),
+                                             ("SHEET", "1 / 9"), ("DATE", __import__("datetime").date.today().isoformat()))):
+                cell = tk.Frame(self.tblock, highlightthickness=1)
+                cell.grid(row=i // 2, column=i % 2, sticky="nsew")
+                l1 = tk.Label(cell, text=lab_, anchor="w", padx=6)
+                l1.pack(fill="x")
+                l2 = tk.Label(cell, text=val, anchor="w", padx=6)
+                l2.pack(fill="x", pady=(0, 3))
+                self.tb_cells.append((cell, l1, l2))
+            self.tblock.columnconfigure(0, weight=1)
+            self.tblock.columnconfigure(1, weight=1)
+            self._page_home()
+            self._tab_run()
+            self._page_map()
+            self._page_loops()
+            self.comm_text = self._text_tab("comm", "Messages and queues")
+            self._tab_explorer()
+            self.grpc_text = self._text_tab("grpc", "gRPC")
+            self._tab_checks()
+            self._tab_docs()
+            self.nb.select("home")
+
+        def _page_changed(self, key):
+            c = THEMES[self.theme]
+            for k, w in self.nav.items():
+                on = k == key
+                w.configure(background=c["ink"] if on else c["side"], foreground=c["bg"] if on else c["text"])
+            keys = [k for _, items in SIDEBAR for k, _ in items]
+            if key in keys:
+                self.tb_cells[2][2].configure(text=f"{keys.index(key) + 1} / {len(keys)}")
+
+        def _draw_mark(self):
+            c = THEMES[self.theme]
+            m = self.mark
+            m.delete("all")
+            m.configure(background=c["head"])
+            m.create_rectangle(2, 2, 24, 24, outline=c["ink"], width=1.5)
+            m.create_line(6, 13, 20, 13, fill=c["ink"], width=1.5)
+            m.create_line(13, 6, 13, 20, fill=c["ink"], width=1.5)
+            m.create_rectangle(10, 10, 16, 16, outline=c["ink"], width=1)
+
+        def _panel(self, parent, title):
+            """A bordered drawing panel with a small mono heading; returns its inner frame."""
+            outer = tk.Frame(parent)
+            tk.Label(outer, text=" ".join(title.upper()), anchor="w", font=(self.f_mono, 8)).pack(fill="x", pady=(10, 4))
+            box = tk.Frame(outer, highlightthickness=1, padx=12, pady=10)
+            box.pack(fill="both", expand=True)
+            return outer, box
+
+        def _page_home(self):
+            tab = tk.Frame(self.nb)
+            self.nb.add(tab, "home")
+            self.home_title = tk.Label(tab, text="No project yet", anchor="w", font=(self.f_cond, 24, "bold"))
+            tk.Label(tab, text="S H E E T   1   ·   P R O J E C T   H O M E", anchor="w", font=(self.f_mono, 8)).pack(fill="x")
+            self.home_title.pack(fill="x")
+            self.home_sub = tk.Label(tab, text="Run an export, or open an existing one (File > Open export).",
+                                     anchor="w", font=(self.f_mono, 10))
+            self.home_sub.pack(fill="x", pady=(0, 10))
+            figs = tk.Frame(tab, highlightthickness=1)
+            figs.pack(fill="x")
+            self.figs = []
+            for i in range(4):
+                f = tk.Frame(figs, padx=16, pady=8)
+                f.grid(row=0, column=i, sticky="nsew")
+                figs.columnconfigure(i, weight=1)
+                v = tk.Label(f, text="–", anchor="w", font=(self.f_cond, 24, "bold"))
+                v.pack(fill="x")
+                t = tk.Label(f, text="", anchor="w", font=(self.f_mono, 8))
+                t.pack(fill="x")
+                self.figs.append((f, v, t))
+            cols = tk.Frame(tab)
+            cols.pack(fill="both", expand=True)
+            left = tk.Frame(cols)
+            left.pack(side="left", fill="both", expand=True, padx=(0, 16))
+            right = tk.Frame(cols, width=430)
+            right.pack(side="right", fill="y")
+            o, self.five_box = self._panel(left, "How it works, in five lines")
+            o.pack(fill="x")
+            self.five = tk.Label(self.five_box, text="", anchor="nw", justify="left", font=(self.f_sans, 11))
+            self.five.pack(fill="x")
+            o, wbox = self._panel(left, "Worth a look")
+            o.pack(fill="x")
+            self.worth = tk.Label(wbox, text="", anchor="nw", justify="left", font=(self.f_sans, 10))
+            self.worth.pack(fill="x")
+            row = tk.Frame(left)
+            row.pack(fill="x", pady=12)
+            ttk.Button(row, text="Open the system map  →", style="Accent.TButton",
+                       command=lambda: self._open_docs("map")).pack(side="left")
+            ttk.Button(row, text="Export documentation", command=self._build_docs).pack(side="left", padx=8)
+            o, nb = self._panel(right, "New export")
+            o.pack(fill="x")
+            nb.columnconfigure(0, weight=1)
+            for r, (label, var, cmd) in enumerate((("Top VI or folder", self.target, self._pick_vi),
+                                                   (".proto (optional)", self.proto, self._pick_proto),
+                                                   ("Save to", self.outdir, self._pick_out))):
+                tk.Label(nb, text=label.upper(), anchor="w", font=(self.f_mono, 8)).grid(row=2 * r, column=0, sticky="w", pady=(6, 0))
+                ttk.Entry(nb, textvariable=var).grid(row=2 * r + 1, column=0, sticky="ew")
+                ttk.Button(nb, text="…", width=3, command=cmd).grid(row=2 * r + 1, column=1, padx=(4, 0))
+            ttk.Checkbutton(nb, text="Skip NI library VIs", variable=self.skip_lib, style="Card.TCheckbutton").grid(row=6, column=0, sticky="w", pady=(10, 0))
+            ttk.Checkbutton(nb, text="Build docs after export", variable=self.auto_docs,
+                            style="Card.TCheckbutton").grid(row=7, column=0, sticky="w")
+            self.run_btn2 = ttk.Button(nb, text="R U N   E X P O R T", style="Amber.TButton", command=self._run)
+            self.run_btn2.grid(row=8, column=0, columnspan=2, sticky="ew", pady=(12, 4))
+            self.last_lbl = tk.Label(nb, text=self.last_run or "No run yet.", anchor="w", font=(self.f_mono, 8))
+            self.last_lbl.grid(row=9, column=0, columnspan=2, sticky="w")
+            self.panels = [self.five_box, wbox, nb]
+
+        def _page_map(self):
+            tab = tk.Frame(self.nb)
+            self.nb.add(tab, "map")
+            tk.Label(tab, text="S H E E T   2   ·   S Y S T E M   M A P   ·   L E V E L   1", anchor="w", font=(self.f_mono, 8)).pack(fill="x")
+            tk.Label(tab, text="What runs, and how the parts talk", anchor="w", font=(self.f_cond, 22, "bold")).pack(fill="x")
+            row = tk.Frame(tab)
+            row.pack(fill="x", pady=8)
+            ttk.Button(row, text="Open the drawing  →", style="Accent.TButton", command=lambda: self._open_docs("map")).pack(side="left")
+            tk.Label(row, text="  The drawing opens in your browser; every loop in it can be clicked.",
+                     font=(self.f_sans, 10)).pack(side="left")
+            self.map_text = self._textbox(tab)
+
+        def _page_loops(self):
+            tab = tk.Frame(self.nb)
+            self.nb.add(tab, "loops")
+            tk.Label(tab, text="L E V E L   2   ·   L O O P S", anchor="w", font=(self.f_mono, 8)).pack(fill="x")
+            tk.Label(tab, text="Loops running in parallel", anchor="w", font=(self.f_cond, 22, "bold")).pack(fill="x")
+            tk.Label(tab, text="Double-click a loop to open its sheet: the messages it handles and what each one does.",
+                     anchor="w", font=(self.f_sans, 10)).pack(fill="x", pady=(0, 8))
+            cols = ("name", "where", "pace", "does")
+            self.loop_tv = ttk.Treeview(tab, columns=cols, show="headings", selectmode="browse")
+            for col, w, h in (("name", 190, "LOOP"), ("where", 190, "VI · LOOP"), ("pace", 260, "PACED BY"), ("does", 600, "WHAT IT DOES")):
+                self.loop_tv.heading(col, text=h)
+                self.loop_tv.column(col, width=w, stretch=col == "does", anchor="w")
+            self.loop_tv.pack(fill="both", expand=True)
+            self.loop_tv.bind("<Double-1>", lambda e: self.loop_tv.focus() and self._open_docs(self.loop_tv.focus()))
 
         def _menu(self):
             m = tk.Menu(self)
@@ -3468,7 +3681,7 @@ def gui():
             f.add_command(label="Exit", command=self._close)
             m.add_cascade(label="File", menu=f)
             v = tk.Menu(m, tearoff=False)
-            v.add_command(label="Light / dark theme", command=self._toggle_theme)
+            v.add_command(label="Dark / paper theme", command=self._toggle_theme)
             v.add_command(label="Larger text", command=lambda: self.font_size.set(self.font_size.get() + 1))
             v.add_command(label="Smaller text", command=lambda: self.font_size.set(max(8, self.font_size.get() - 1)))
             m.add_cascade(label="View", menu=v)
@@ -3480,7 +3693,10 @@ def gui():
             h = tk.Menu(m, tearoff=False)
             h.add_command(label="About", command=self._about)
             m.add_cascade(label="Help", menu=h)
-            self.config(menu=m)
+            r = tk.Menu(self, tearoff=False)
+            r.add_command(label="Run export", command=self._run, accelerator="F5")
+            r.add_command(label="Open existing export...", command=self._open_json, accelerator="Ctrl+O")
+            self.menus = {"File": f, "Run": r, "View": v, "Help": h}
             self.bind("<Control-o>", lambda e: self._open_json())
             self.bind("<Control-s>", lambda e: self._save())
             self.bind("<F5>", lambda e: self._run())
@@ -3498,8 +3714,9 @@ def gui():
             return w
 
         def _tab_run(self):
-            tab = ttk.Frame(self.nb, padding=16)
-            self.nb.add(tab, text="  Run  ")
+            tab = tk.Frame(self.nb)
+            self.nb.add(tab, "run")
+            tk.Label(tab, text="Run an export", anchor="w", font=(self.f_cond, 22, "bold")).pack(fill="x", pady=(0, 6))
             card = ttk.Frame(tab, style="Card.TFrame", padding=16)
             card.pack(fill="x")
             card.columnconfigure(1, weight=1)
@@ -3526,8 +3743,8 @@ def gui():
             self.log.pack(fill="both", expand=True, pady=(4, 0))
 
         def _tab_explorer(self):
-            tab = ttk.Frame(self.nb, padding=(0, 8, 0, 0))
-            self.nb.add(tab, text="  Explorer  ")
+            tab = tk.Frame(self.nb)
+            self.nb.add(tab, "explorer")
             pw = ttk.PanedWindow(tab, orient="horizontal")
             pw.pack(fill="both", expand=True)
             left = ttk.Frame(pw)
@@ -3571,14 +3788,16 @@ def gui():
             self.__dict__.setdefault("texts", []).append(t)
             return t
 
-        def _text_tab(self, name):
-            tab = ttk.Frame(self.nb, padding=(0, 8, 0, 0))
-            self.nb.add(tab, text=f"  {name}  ")
+        def _text_tab(self, key, name):
+            tab = tk.Frame(self.nb)
+            self.nb.add(tab, key)
+            tk.Label(tab, text=name, anchor="w", font=(self.f_cond, 22, "bold")).pack(fill="x", pady=(0, 6))
             return self._textbox(tab)
 
         def _tab_checks(self):
-            tab = ttk.Frame(self.nb, padding=(0, 8, 0, 0))
-            self.nb.add(tab, text="  Checks  ")
+            tab = tk.Frame(self.nb)
+            self.nb.add(tab, "checks")
+            tk.Label(tab, text="Checks", anchor="w", font=(self.f_cond, 22, "bold")).pack(fill="x", pady=(0, 6))
             bar = ttk.Frame(tab)
             bar.pack(fill="x", pady=(0, 6))
             self.sev = {s: tk.BooleanVar(value=s != "INFO") for s in ("WARN", "CHECK", "INFO")}
@@ -3612,16 +3831,17 @@ def gui():
             self.all_checks = []
 
         def _tab_docs(self):
-            tab = ttk.Frame(self.nb, padding=16)
-            self.nb.add(tab, text="  Documentation  ")
+            tab = tk.Frame(self.nb)
+            self.nb.add(tab, "docs")
+            tk.Label(tab, text="Export documentation", anchor="w", font=(self.f_cond, 22, "bold")).pack(fill="x", pady=(0, 6))
             card = ttk.Frame(tab, style="Card.TFrame", padding=16)
             card.pack(fill="x")
-            ttk.Label(card, text="Documentation for people who need to understand the code", style="CardHead.TLabel").pack(anchor="w")
-            ttk.Label(card, style="Card.TLabel", wraplength=1100, justify="left", text=(
-                "Overview, architecture (design patterns, parallel loops, communication diagram), flow diagrams "
-                "(message flows, startup to shutdown, gRPC requests), a logic block diagram and reference page for "
-                "every VI, and every issue with a suggested fix. It is an offline web page: diagrams can be zoomed, "
-                "dragged and clicked, and everything is searchable. A Markdown copy (docs.md) is written too.")).pack(anchor="w", pady=(6, 10))
+            ttk.Label(card, text="Design notes for people who need to understand the code", style="CardHead.TLabel").pack(anchor="w")
+            ttk.Label(card, style="Card.TLabel", wraplength=1000, justify="left", text=(
+                "Start at the project home, open the system map, click a loop to see the messages it handles, and "
+                "click a message to see its logic. Every VI also has a reference page, and every issue has a "
+                "suggested fix. It is an offline web page in a blueprint style (dark, or paper for printing), "
+                "and a Markdown copy (docs.md) is written too.")).pack(anchor="w", pady=(6, 10))
             row = ttk.Frame(card, style="Card.TFrame")
             row.pack(anchor="w")
             ttk.Button(row, text="Build documentation  (F7)", style="Accent.TButton", command=self._build_docs).pack(side="left")
@@ -3639,54 +3859,99 @@ def gui():
         def _apply_theme(self):
             c = THEMES[self.theme]
             s = self.style
+            sans, mono = (self.f_sans, 10), (self.f_mono, 9)
             s.configure(".", background=c["bg"], foreground=c["text"], fieldbackground=c["panel"], bordercolor=c["line"],
-                        lightcolor=c["bg"], darkcolor=c["bg"], troughcolor=c["bg"], font=("Segoe UI", 10))
+                        lightcolor=c["bg"], darkcolor=c["bg"], troughcolor=c["panel"], font=sans, focuscolor=c["accent"])
             s.configure("TFrame", background=c["bg"])
             s.configure("Card.TFrame", background=c["panel"], relief="solid", borderwidth=1)
-            s.configure("Bar.TFrame", background=c["panel"])
-            for name, bg in (("TLabel", c["bg"]), ("Card.TLabel", c["panel"]), ("Bar.TLabel", c["panel"])):
+            for name, bg in (("TLabel", c["bg"]), ("Card.TLabel", c["panel"])):
                 s.configure(name, background=bg, foreground=c["text"])
-            s.configure("CardHead.TLabel", background=c["panel"], foreground=c["text"], font=("Segoe UI Semibold", 12))
-            s.configure("Muted.TLabel", background=c["bg"], foreground=c["muted"])
-            s.configure("TCheckbutton", background=c["bg"], foreground=c["text"])
-            s.configure("Card.TCheckbutton", background=c["panel"], foreground=c["text"])
-            s.map("TCheckbutton", background=[("active", c["bg"])])
-            s.map("Card.TCheckbutton", background=[("active", c["panel"])])
-            s.configure("TButton", background=c["panel"], foreground=c["text"], padding=(10, 5), borderwidth=1)
-            s.map("TButton", background=[("active", c["sel"])])
-            s.configure("Accent.TButton", background=c["accent"], foreground=c["accent_fg"], padding=(14, 6),
-                        font=("Segoe UI Semibold", 10))
-            s.map("Accent.TButton", background=[("active", c["accent"]), ("disabled", c["line"])])
-            s.configure("Head.TButton", background=c["head"], foreground=c["head_fg"], borderwidth=0, padding=(8, 3))
-            s.map("Head.TButton", background=[("active", c["accent"])])
-            s.configure("TNotebook", background=c["bg"], borderwidth=0)
-            s.configure("TNotebook.Tab", background=c["bg"], foreground=c["muted"], padding=(14, 6), borderwidth=0)
-            s.map("TNotebook.Tab", background=[("selected", c["panel"])], foreground=[("selected", c["accent"])])
-            s.configure("Treeview", background=c["panel"], fieldbackground=c["panel"], foreground=c["text"], rowheight=24,
-                        borderwidth=0)
+            s.configure("CardHead.TLabel", background=c["panel"], foreground=c["text"], font=(self.f_cond, 13, "bold"))
+            s.configure("Muted.TLabel", background=c["bg"], foreground=c["muted"], font=mono)
+            for name, bg in (("TCheckbutton", c["bg"]), ("Card.TCheckbutton", c["panel"])):
+                s.configure(name, background=bg, foreground=c["text"], indicatorbackground=c["panel"], indicatorforeground=c["ink"])
+                s.map(name, background=[("active", bg)])
+            s.configure("TButton", background=c["bg"], foreground=c["text"], padding=(10, 4), borderwidth=1, relief="solid",
+                        bordercolor=c["line"], font=mono)
+            s.map("TButton", background=[("active", c["sel"])], bordercolor=[("active", c["accent"])])
+            s.configure("Accent.TButton", background=c["box"], foreground=c["text"], bordercolor=c["ink"], font=(self.f_mono, 9, "bold"))
+            s.map("Accent.TButton", background=[("active", c["sel"])])
+            s.configure("Amber.TButton", background=c["amber"], foreground="#0D2742" if self.theme == "dark" else "#FFFFFF",
+                        bordercolor=c["amber"], font=(self.f_mono, 10, "bold"), padding=(10, 8))
+            s.map("Amber.TButton", background=[("active", c["amber"]), ("disabled", c["line"])])
+            s.configure("Treeview", background=c["panel"], fieldbackground=c["panel"], foreground=c["text"], rowheight=26,
+                        borderwidth=0, font=sans)
             s.map("Treeview", background=[("selected", c["sel"])], foreground=[("selected", c["text"])])
-            s.configure("Treeview.Heading", background=c["bg"], foreground=c["muted"], font=("Segoe UI Semibold", 9))
-            s.configure("TEntry", fieldbackground=c["panel"], foreground=c["text"], insertcolor=c["text"])
-            s.configure("TCombobox", fieldbackground=c["panel"], foreground=c["text"])
-            s.configure("TSpinbox", fieldbackground=c["panel"], foreground=c["text"])
+            s.configure("Treeview.Heading", background=c["bg"], foreground=c["muted"], font=(self.f_mono, 8), relief="flat")
+            s.configure("TEntry", fieldbackground=c["panel"], foreground=c["text"], insertcolor=c["text"], bordercolor=c["line"])
+            s.configure("TCombobox", fieldbackground=c["panel"], foreground=c["text"], arrowcolor=c["ink"])
+            s.configure("TSpinbox", fieldbackground=c["panel"], foreground=c["text"], arrowcolor=c["ink"])
+            s.configure("TScrollbar", background=c["panel"], troughcolor=c["bg"], arrowcolor=c["ink"], bordercolor=c["inner"])
+            s.configure("TProgressbar", background=c["ink"], troughcolor=c["panel"])
+            s.configure("TPanedwindow", background=c["bg"])
+            self.option_add("*TCombobox*Listbox.background", c["panel"])
+            self.option_add("*TCombobox*Listbox.foreground", c["text"])
+
+            def paint(w):
+                """Plain tk widgets take the page colours (labels, frames) unless they are special."""
+                for ch in w.winfo_children():
+                    if isinstance(ch, (tk.Frame, tk.Label)) and ch not in skip:
+                        ch.configure(background=c["bg"])
+                        if isinstance(ch, tk.Label):
+                            ch.configure(foreground=c["text"])
+                    paint(ch)
+            skip = set()
+            paint(self.body)
+            self.body.configure(background=c["bg"])
+            self.nb.configure(background=c["bg"])
             self.configure(background=c["bg"])
-            self.header.configure(background=c["head"])
-            for w in (self.h_title, self.h_sub, self.h_credit):
-                w.configure(background=c["head"], foreground=c["head_fg"] if w is self.h_title else "#aab3c2")
+            for w in (self.top, self.word, self.path_lbl, self.theme_btn, *self.menu_btns):
+                w.configure(background=c["head"])
+            self.word.configure(foreground=c["head_fg"], font=(self.f_cond, 13, "bold"))
+            self.path_lbl.configure(foreground=c["muted"], font=(self.f_mono, 9))
+            self.theme_btn.configure(foreground=c["text"], font=mono, highlightthickness=1, highlightbackground=c["line"])
+            for b in self.menu_btns:
+                b.configure(foreground=c["text"], font=(self.f_sans, 10))
+            self.top_line.configure(background=c["line"])
+            self.side_line.configure(background=c["line"])
+            self.statusbar.configure(background=c["head"])
+            self.status_lbl.configure(background=c["head"], foreground=c["muted"], font=mono)
+            self._draw_mark()
+            self.side.configure(background=c["side"])
+            for h in self.nav_heads:
+                h.configure(background=c["side"], foreground=c["muted"], font=(self.f_mono, 8))
+            for w in self.nav.values():
+                w.configure(font=(self.f_sans, 10))
+            self.tblock.configure(background=c["side"])
+            for cell, l1, l2 in self.tb_cells:
+                cell.configure(background=c["side"], highlightbackground=c["line"], highlightcolor=c["line"])
+                l1.configure(background=c["side"], foreground=c["muted"], font=(self.f_mono, 7))
+                l2.configure(background=c["side"], foreground=c["text"], font=(self.f_mono, 9))
+            for p in self.panels:
+                p.configure(background=c["panel"], highlightbackground=c["line"], highlightcolor=c["line"])
+                for ch in p.winfo_children():
+                    if isinstance(ch, tk.Label):
+                        ch.configure(background=c["panel"], foreground=c["text"] if ch not in (self.last_lbl,) else c["muted"])
+            for f, v, t in self.figs:
+                f.master.configure(background=c["panel"], highlightbackground=c["line"])
+                f.configure(background=c["panel"])
+                v.configure(background=c["panel"], foreground=c["text"])
+                t.configure(background=c["panel"], foreground=c["muted"])
+            self.figs[3][1].configure(foreground=c["amber"])
             for t in self.texts + self.texts_extra + [self.log]:
                 t.configure(background=c["panel"], foreground=c["text"], insertbackground=c["text"],
                             selectbackground=c["sel"], highlightthickness=1, highlightbackground=c["line"],
                             highlightcolor=c["line"])
                 for tag in ("warn", "check", "info", "tag", "str", "type", "frame"):
                     t.tag_configure(tag, foreground=c[tag])
-                t.tag_configure("head", foreground=c["accent"], font=("Consolas", self.font_size.get(), "bold"))
                 t.tag_configure("hit", background=c["hit"])
             for sv in ("warn", "check", "info"):
                 self.chk.tag_configure(sv, foreground=c[sv])
             self._apply_font()
+            self._page_changed(self.nb.current)
 
         def _toggle_theme(self):
-            self.theme = "dark" if self.theme == "light" else "light"
+            self.theme = "paper" if self.theme == "dark" else "dark"
             self._apply_theme()
 
         def _apply_font(self):
@@ -3695,9 +3960,9 @@ def gui():
             except (tk.TclError, ValueError):
                 return
             for t in self.texts + [self.log]:
-                t.configure(font=("Consolas", size))
-                t.tag_configure("head", font=("Consolas", size, "bold"))
-            self.chk_detail.configure(font=("Segoe UI", 10))
+                t.configure(font=(self.f_mono, size))
+                t.tag_configure("head", font=(self.f_mono, size, "bold"), foreground=THEMES[self.theme]["accent"])
+            self.chk_detail.configure(font=(self.f_sans, 10))
 
         # ---------------- text helpers
         def _set_text(self, t, s):
@@ -3769,7 +4034,7 @@ def gui():
             recent = [self.target.get()] + [r for r in self.cfg.get("recent", []) if r != self.target.get()]
             self.cfg.update(helpers=self.helpers.get(), target=self.target.get(), proto=self.proto.get(),
                             outdir=self.outdir.get(), skip_lib=self.skip_lib.get(), auto_docs=self.auto_docs.get(),
-                            font_size=self.font_size.get(), theme=self.theme,
+                            font_size=self.font_size.get(), theme=self.theme, last_run=self.last_run,
                             recent=[r for r in recent if r][:10])
             save_cfg(self.cfg)
             self.target_box.configure(values=self.cfg["recent"])
@@ -3801,9 +4066,11 @@ def gui():
             self._remember()
             self.running = True
             self.run_btn.configure(state="disabled")
+            self.run_btn2.configure(state="disabled")
             self.prog.start(12)
             self.status.set("Starting LabVIEW...")
             self._logline(f"Export of {tgt}")
+            self.t0 = __import__("time").time()
             threading.Thread(target=self._worker, args=(hd, roots, self.skip_lib.get(), pr), daemon=True).start()
 
         def _worker(self, hd, roots, skip, pr=""):
@@ -3845,6 +4112,7 @@ def gui():
             self.running = False
             self.prog.stop()
             self.run_btn.configure(state="normal")
+            self.run_btn2.configure(state="normal")
 
         def _finish(self, results, errors, entries, ctx, ov, json_path=""):
             self._stop()
@@ -3856,9 +4124,13 @@ def gui():
             self._collect_checks()
             self._fill_checks()
             msg = f"{len(results)} VIs read, {len(errors)} errors."
+            if not json_path and getattr(self, "t0", None):
+                self.last_run = f"Last run took {int(__import__('time').time() - self.t0)} s · {len(errors)} errors"
+                self.last_lbl.configure(text=self.last_run)
+            self._fill_home()
             self._logline("Done: " + msg)
             self.status.set("Done: " + msg)
-            self.nb.select(1)
+            self.nb.select("home")
             if not json_path and self.auto_docs.get() and self.outdir.get().strip():
                 folder = self.outdir.get().strip()
                 try:
@@ -3868,6 +4140,45 @@ def gui():
                     self._build_docs()
                 except Exception as e:
                     self._logline(f"Save failed: {e}")
+
+        def _fill_home(self):
+            """Home figures, five lines, worth a look, the map text and the loop list (from the doc generator)."""
+            try:
+                import vi_docs
+                doc = vi_docs.Doc({"communication": self.ctx.comm(), "grpc": self.ctx.grpc(), "app": f"{APP} {VERSION}"},
+                                  self.ctx)
+                sh = vi_docs.Sheets(doc)
+            except Exception as e:
+                self.five.configure(text=f"Summary not available: {e}")
+                return
+            root = doc.name[doc.roots[0]] if doc.roots else "?"
+            self.home_title.configure(text=os.path.splitext(root)[0])
+            self.home_sub.configure(text=f"{root} and {len(doc.keys) - 1} subVIs")
+            sev = Counter(c[:5].strip() for _, c in doc.all_checks())
+            chans = [c for c in doc.comm if not c["name"].startswith(("?", "("))]
+            msgs = len({m for c in chans for s in c["senders"] for m in s["messages"]})
+            vals = [(len(doc.keys), "VIS"), (len(sh.loops), "LOOPS IN PARALLEL"), (f"{msgs} · {len(chans)}", "MESSAGES · QUEUES"),
+                    (sev.get("WARN", 0) + sev.get("CHECK", 0), f"TO LOOK AT · {sev.get('WARN', 0)} WARNINGS")]
+            for (f, v, t), (n, label) in zip(self.figs, vals):
+                v.configure(text=str(n))
+                t.configure(text=label)
+            self.figs[3][1].configure(foreground=THEMES[self.theme]["amber"])
+            self.five.configure(text="\n".join(f"{i}.  {x}" for i, x in enumerate(sh.five_lines(), 1)) or "No parallel loops found.")
+            worth = vi_docs.top_issues(doc, 5)
+            self.worth.configure(text="\n".join(f"{c[:5].strip()}   {c[5:].strip()[:150]}" for _, c in worth) or "Nothing flagged.",
+                                 wraplength=760)
+            lines = []
+            for x in sh.loops:
+                lines += [f"{x['name'].upper()}", f"  {x['vi']} {x['tag']} · {x['paced']}", f"  {x['line']}"]
+                for c in sh._sends(x):
+                    to = sorted({r["vi"] + " " + r["loop"].split(" [")[0] for r in c["receivers"]})
+                    lines.append(f"  sends on {c['kind']} \"{c['name']}\" to {', '.join(to) or '?'}")
+                lines.append("")
+            self._set_text(self.map_text, "\n".join(lines))
+            self.loop_tv.delete(*self.loop_tv.get_children())
+            for x in sh.loops:
+                self.loop_tv.insert("", "end", iid=x["sheet"], values=(x["name"], f"{x['vi']} {x['tag']}", x["paced"], x["line"]))
+            self.nav["checks"].configure(text=f"Checks   ({sev.get('WARN', 0) + sev.get('CHECK', 0)})")
 
         # ---------------- explorer
         def _fill_tree(self):
@@ -3912,7 +4223,7 @@ def gui():
             for i, e in enumerate(self.entries):
                 if e["key"] == key and not e["repeat"]:
                     self.filter.set("")
-                    self.nb.select(1)
+                    self.nb.select("explorer")
                     self.tree.see(str(i))
                     self.tree.selection_set(str(i))
                     return
@@ -4044,11 +4355,18 @@ def gui():
             self.pages.insert("", "end", iid="vis", text="VIs", open=True)
             for i, k in enumerate(self.results):
                 self.pages.insert("vis", "end", iid=f"vi-{i + 1}", text=self.results[k].get("name", ""))
-            self.nb.select(5)
+            self.nb.select("docs")
+            if self.pending_page:
+                self._open_docs(self.pending_page)
+                self.pending_page = ""
 
         def _open_docs(self, page):
             if not self.docs_path or not os.path.isfile(self.docs_path):
-                messagebox.showinfo(APP, "Build the documentation first.")
+                if not self.results:
+                    messagebox.showinfo(APP, "Run an export or open one first.")
+                    return
+                self.pending_page = page or "home"
+                self._build_docs()
                 return
             if page == "vis":
                 return

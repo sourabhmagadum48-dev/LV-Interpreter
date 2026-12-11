@@ -41,7 +41,7 @@ The exporter only reads VIs. It never changes or saves them.
 - **Shows full cluster contents.** Dataflow lines show `{element: type, ...}` on one line, and the VI header expands every cluster input and output element by element. A cluster that matches a project typedef is named after it (`Config.ctl{...}`).
 - **Maps communication between loops.** For every queue, notifier, user event, channel and actor message it lists who creates it, which loop sends which message names, which loop receives, which case handles each message, and a one-line summary of that case. References and message names are followed through subVIs (for example the QMH template's `Enqueue Message.vi` and `Dequeue Message.vi`).
 - **Maps gRPC services.** Give it a `.proto` file or folder (or let it search near the top-level VI). It parses services, RPCs, messages and enums in Python (no `protoc`), finds the [grpc-labview](https://github.com/ni/grpc-labview) server and client VIs in the hierarchy, and maps each RPC to the VI or event case that handles it.
-- **Writes documentation** (v3.2): an offline, interactive web page with an overview, the architecture (design patterns, parallel loops, a communication diagram, a module diagram), flow diagrams (message flows, startup to shutdown, gRPC requests), a logic block diagram and reference page for every VI, and every issue with a suggested fix. A Markdown copy is written too. See [Documentation](#documentation).
+- **Writes design notes** (v3.2): an offline, interactive set of blueprint-style sheets that start simple (how it works in five lines, a system map of the parallel loops and how they talk) and go deeper on click (the messages a loop handles, then one message's logic), plus reference pages for every VI and every issue with a suggested fix. A Markdown copy is written too. See [Documentation](#documentation).
 - **Explains itself.** `vi_export.json` starts with a `readme` field (what the tool is, how to read the data, the notation key), and `vi_summary.txt` starts with a short version, so either file makes sense on its own.
 
 ## Example output
@@ -161,25 +161,29 @@ CHECKS
 
 ## Usage
 ### Window
-Double-click `VI_Exporter.exe` or `Run_VI_Exporter.bat`. The window has six tabs:
+Double-click `VI_Exporter.exe` or `Run_VI_Exporter.bat`. The window uses a dark blueprint style by default (**dark / paper** at the top right switches to a light drawing-paper style). The left side has three groups:
 
-| Tab | What it does |
-|---|---|
-| **Run** | Target VI or folder (with recent targets), optional `.proto` file or folder, output folder, helper VI folder. Press **Run export** (F5). With **Save and build documentation after the run** ticked, it then writes the export files and the documentation to the output folder. **Open existing export...** (Ctrl+O) loads a `vi_export.json` from an earlier run; this needs no LabVIEW. |
-| **Explorer** | The subVI hierarchy, with a filter box. Click a VI to see its outline. WARN, CHECK, INFO, `#tags`, strings, types and frame titles are coloured. **Find** searches the page. |
-| **Checks** | Every WARN, CHECK and INFO in one table. Filter by severity, by VI or by text. Selecting a row shows a suggested fix; double-clicking it opens that VI in Explorer. |
-| **Communication** | The communication map. |
-| **gRPC** | The gRPC map. |
-| **Documentation** | **Build documentation** (F7), **Open in browser**, **Open Markdown**, **Open folder**, and a list of the pages: double-click one to open it in the browser. |
+| Group | Page | What it does |
+|---|---|---|
+| PROJECT | **Home** | The project's figures (VIs, loops running in parallel, messages and queues, checks to look at), **how it works, in five lines**, the issues worth a look, and the **New export** panel: top VI or folder, optional `.proto`, where to save, *Skip NI library VIs*, *Build docs after export*, and **RUN EXPORT**. |
+| | **Run an export** | All settings (including the helper VI folder and recent targets) and the progress log. **Open existing export...** (Ctrl+O) loads a `vi_export.json` from an earlier run; this needs no LabVIEW. |
+| UNDERSTAND | **System map** | Every parallel loop in plain words, what it sends to whom, and a button that opens the drawing in the browser. |
+| | **Loops** | The loops in a table; double-click one to open its sheet (the messages it handles and what each one does). |
+| | **Messages and queues** | The communication map. |
+| | **All VIs** | The subVI hierarchy and each VI's outline, coloured, with Find. |
+| | **gRPC** | The gRPC map. |
+| REVIEW | **Checks** | Every WARN, CHECK and INFO in a table, filtered by severity, VI or text, with a suggested fix. Double-click to open the VI. |
+| | **Export documentation** | Build the documentation (F7), open it in the browser, open the Markdown copy or the folder. |
+
+The top bar has the File, Run, View and Help menus and shows the current target. A title block (drawn by, revision, sheet, date) sits at the bottom of the side panel. Settings, recent targets and the theme are remembered in `%USERPROFILE%\.vi_exporter.json`.
 
 **File > Save JSON + text...** (Ctrl+S) writes:
 - `vi_summary.txt`: a short primer, the overview (with the communication map and gRPC map), then every VI's outline. Use this one for a review.
 - `vi_export.json`: a `readme` primer first, then `overview`, `communication`, `grpc`, and the raw data of every VI (`vis`).
 
-**View > Light / dark theme** and the text size are remembered with the other settings in `%USERPROFILE%\.vi_exporter.json`.
-
-![Explorer tab](docs/images/gui_explorer.png)
-![Checks tab](docs/images/gui_checks.png)
+![Home](docs/images/app_home.png)
+![Loops](docs/images/app_loops.png)
+![Checks](docs/images/app_checks.png)
 
 ### Command line
 ```
@@ -190,30 +194,30 @@ python vi_docs.py "C:\path\to\output folder\vi_export.json" "C:\path\to\docs fol
 ```
 This prints the overview and every outline, and saves both files to the output folder if one is given. The target can also be a folder of VIs. `--proto` takes a `.proto` file or a folder of them; without it the exporter searches near the top-level VI. `--docs` also writes the documentation to `<output folder>\docs`. `vi_docs.py` builds the documentation from an existing export without LabVIEW.
 
+
 ## Documentation
-`vi_docs.py` turns `vi_export.json` into documentation for people who need to understand the code. It writes `index.html`, `mermaid.min.js` and `docs.md` to a folder. Open `index.html` in any browser; it works offline and sends nothing anywhere.
+`vi_docs.py` turns `vi_export.json` into design notes for people who need to understand the code. It writes `index.html`, `mermaid.min.js`, a `fonts` folder and `docs.md` to a folder. Open `index.html` in any browser; it works offline and sends nothing anywhere.
 
-| Page | Contents |
-|---|---|
-| **Overview** | What the application does, inferred from VI descriptions, front panels, messages and the work the VIs do. Top-level VI, size, WARN/CHECK counts, the call tree and a module (folder) diagram. |
-| **Architecture** | The design patterns found: QMH, producer/consumer, event-driven UI, state machine, FGV, user events, actor messages, gRPC server/client. Each parallel loop with its role and pace, and a communication diagram with loops as nodes and queues, notifiers, user events and gRPC calls as labelled arrows. |
-| **Flows** | Startup → run → shutdown. A message-flow diagram for every message handler: which loop or case sends which message to which case. A gRPC request sequence that marks RPCs that never reply. |
-| **gRPC** | Each RPC with its request and response fields, the VI or event case that handles it, and what that handler does. |
-| **Issues** | Every WARN and CHECK with a suggested fix, filterable by severity. |
-| **One page per VI** | Purpose, settings, callers and subVIs, inputs and outputs, cluster contents, a logic block diagram, loops, checks, and the full outline. |
+The notes are drawn like an engineering drawing set: a dark blueprint sheet by default (or drawing paper for printing), each sheet with a breadcrumb and a title block. You start simple and click to go deeper:
 
-In the logic block diagram, case and event structures are decisions with one branch per frame, and each frame lists its main nodes and the kind of work it does. Loops show their pace. Sibling loops are drawn as parallel branches.
+| Level | Sheet | What it shows |
+|---|---|---|
+| 1 | **Project home** | The figures (VIs, loops in parallel, messages and queues, checks), **how it works, in five lines** (plain sentences built from the loops' roles), the issues worth a look. |
+| 1 | **System map** | One box per parallel loop: its plain name, where it is, what paces it and one line on what it does. Queues, notifiers and events are labelled arrows between loops. Hardware, files, the operator and a gRPC client are dashed boxes. Click a loop to open it. |
+| 2 | **Inside a loop** | For a message handler: the main path (which message leads to which next message), the messages sent by the operator or other loops, and a **never sent** note for dead cases. Click a message to see what it does (in a few steps), what it touches (DAQ, files, UI) and who sends it. For other loops: one pass of the loop. |
+| 3 | **One step's logic** | A flowchart of one message case: the message arrives, the VIs and functions it calls, decisions with their branches, done. Next to it: the data going in and out, and the exporter's raw outline for reviewers. |
+| ref | **Issues, gRPC, Architecture details, All flows, one page per VI** | The detailed reference: every WARN/CHECK with a suggested fix, each RPC and its handler, design patterns, the call tree and modules, every VI's inputs, outputs, cluster contents, logic block diagram, checks and full outline. |
 
-In all diagrams you can drag to pan and use Ctrl+wheel or the buttons to zoom. Click a VI to open its page. The search box filters the VI list, and Enter searches every page. A Light/dark button switches the theme.
+In every diagram you can drag to pan and use Ctrl+wheel or the buttons to zoom. The search box filters the VI list, and Enter searches every sheet.
 
-The diagrams use [Mermaid](https://mermaid.js.org) 11 (MIT licence, `vendor/MERMAID_LICENSE.txt`), shipped in `vendor/mermaid.min.js` and built into the exe, so no internet connection is needed.
+The diagrams use [Mermaid](https://mermaid.js.org) 11 (MIT licence, `vendor/MERMAID_LICENSE.txt`) and the text uses IBM Plex Sans, Sans Condensed and Mono (SIL Open Font Licence, `vendor/fonts/IBM_PLEX_OFL.txt`). Both are shipped in `vendor/` and built into the exe, so no internet connection is needed.
 
-Example pages for a made-up cryo-control project (a LabVIEW gRPC server built with grpc-labview and NI's QMH template):
+Example sheets for a made-up cryo-control project (a LabVIEW gRPC server built with grpc-labview and NI's QMH template):
 
-![Overview](docs/images/docs_overview.png)
-![Architecture](docs/images/docs_architecture.png)
-![Flows](docs/images/docs_flows.png)
-![A VI page with its logic block diagram](docs/images/docs_vi.png)
+![Sheet 1: project home](docs/images/sheet1_home.png)
+![Sheet 2: system map](docs/images/sheet2_system_map.png)
+![Sheet 3: inside a loop](docs/images/sheet3_loop.png)
+![Sheet 4: one step's logic](docs/images/sheet4_logic.png)
 
 ## gRPC
 For a LabVIEW core served over gRPC with NI's [grpc-labview](https://github.com/ni/grpc-labview) toolkit:
@@ -345,6 +349,7 @@ If the grpc-labview VIs live in vi.lib or user.lib, the calls to them are still 
 | `VI_Exporter.py` | the app: window, command line, outline, checks, communication map, `.proto` parser and gRPC map |
 | `vi_docs.py` | documentation generator (`vi_export.json` → interactive HTML + Markdown) |
 | `vendor/mermaid.min.js` | Mermaid diagram library (MIT, `vendor/MERMAID_LICENSE.txt`) used offline by the documentation |
+| `vendor/fonts/` | IBM Plex fonts (OFL, `IBM_PLEX_OFL.txt`) for the documentation and the window |
 | `docs/images/` | screenshots of a made-up example project |
 | `VD_Objects.vi` | LabVIEW helper: every object on a block diagram |
 | `VD_Wires.vi` | LabVIEW helper: every wire, with its terminals and data types |
@@ -374,7 +379,10 @@ Windows Smart App Control, or a company application-control policy, may block a 
 **3.2.0** (December 2026)
 - New:
   - documentation generator (`vi_docs.py`): an interactive offline HTML site and Markdown with overview, architecture, flow and logic diagrams, VI reference pages and issues with fixes; built from the window, with `--docs`, or from an existing `vi_export.json`;
-  - reworked window: tabs (Run, Explorer, Checks, Communication, gRPC, Documentation), a checks table with filters and suggested fixes, syntax colouring and find in the outline, recent targets, output folder, light/dark theme, an About box, and opening an existing export without LabVIEW.
+  - blueprint design for the window and the documentation (dark by default, paper as the alternative), IBM Plex fonts, title blocks;
+  - documentation you can drill into: project home → system map → inside a loop → one step's logic, then the detailed reference pages;
+  - window with a side panel (Home, Run an export, System map, Loops, Messages and queues, All VIs, gRPC, Checks, Export documentation), a home page with a New export panel, a loop table, a checks table with filters and suggested fixes, coloured outline with Find, recent targets, and opening an existing export without LabVIEW.
+- Fixed: documentation for exports with VIs on several drives (for example with NI library VIs included).
 
 **3.1.0** (December 2026)
 - New:
