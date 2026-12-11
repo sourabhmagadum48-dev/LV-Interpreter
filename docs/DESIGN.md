@@ -1,6 +1,6 @@
 # VI Exporter — design notes
 
-These notes explain how VI Exporter v3 reads a block diagram, what the LabVIEW data means, how the cross-VI checks work, and how to rebuild the two helper VIs.
+These notes explain how VI Exporter v3.2 reads a block diagram, what the LabVIEW data means, how the cross-VI checks work, and how to rebuild the two helper VIs.
 
 ## Pipeline
 1. Python connects to `LabVIEW.Application` through ActiveX (pywin32). Every call is a raw IDispatch `Invoke` (a method call or a property get), so no type-library cache is involved.
@@ -9,7 +9,8 @@ These notes explain how VI Exporter v3 reads a block diagram, what the LabVIEW d
 4. `VD_Objects.vi` runs and returns indicator **Objects**: one row of 11 fields per GObject on the block diagram.
 5. `VD_Wires.vi` runs and returns indicator **Wires**: one row per wire, with 7 fields for each terminal the wire joins.
 6. Frame names come from NI's `vi.lib\Utility\traverseref.llb\Traverse for GObjects.vi`, run with Class Name "MultiFrameStructure" and target BD. Its output feeds `resource\plugins\PopupMenus\edit time panel and diagram\Rearrange Cases.llb\RC_Get Frame Names from Multiframe Structure.vi`.
-7. Python rebuilds each diagram as a tree from the UID and owner-UID links, and maps wires to objects by terminal UID. It follows data through tunnels and shortens each terminal's type XML to a short name. It then prints the outline and runs the checks, using a context that covers every exported VI.
+7. For every non-library typedef (`.ctl`) in the VI's *List of SubVIs*, Python prints the typedef to text too, so clusters can be named after their typedef.
+8. Python rebuilds each diagram as a tree from the UID and owner-UID links, and maps wires to objects by terminal UID. It follows data through tunnels and shortens each terminal's type XML to a short name. It then prints the outline and runs the checks, using a context that covers every exported VI.
 
 ## Rebuilding the helper VIs
 Use LabVIEW with VI Scripting on: **Tools > Options > VI Server**, then tick "Show VI Scripting functions, properties and methods". Turn off automatic error handling for these VIs.
@@ -66,7 +67,7 @@ After any change to a Bundle, delete the indicator and create it again (right-cl
   - It starts with `<LvVariant><Name>Data Type</Name>`.
   - Tags seen: Cluster, Array, Refnum (RefKind "LV Object", "Queue", "Byte Stream File", "Generic Tag", "VISA"), Boolean, DBL, SGL, I16, I32, U16, U32, EB, EW, String, Path, Object (with Class), LvVariant, DBLWaveform, Timestamp.
   - The cluster of Boolean, I32 and String is shown as `error`.
-  - The XML is cut at 600 characters, and the parser copes with that.
+  - The XML is cut at 600 characters, and the parser copes with that (see *Cluster types* below).
   - Polymorphic inputs (for example Divide's y) report the wired type, so some coercions show only `(coerced)`.
 - **ControlReferenceConstant:** its wire-terminal name is the linked control's name.
 - **Express VIs:** their VI Path is `Caller.vi\0`, so their label is used as the name.
@@ -84,6 +85,14 @@ After any change to a Bundle, delete the indicator and create it again (right-cl
   - When data crosses outward, the line shows the destination outside it.
   - Lines are sorted in dataflow order (sources first), then left to right.
 - **Property and invoke nodes** fed by a reference name their target when it is a named control or constant. The `nodes:` list always shows the full target trace.
+
+## Cluster types (v3.1)
+- Each wire type XML becomes a **type tree**: scalars, arrays (`dims`, `of`) and clusters (`e` elements with names, `nelts`, `trunc` when the XML was cut short). An error cluster (status, code, source) stays `error`.
+- **One-line form** on dataflow lines: `{rate: DBL, chans: 1D String, +3 more}`. Nested clusters are shown two levels deep, then as `Cluster(n)` or their typedef name.
+- **Expanded form** in the VI header (*Cluster contents*): Print to Text numbers cluster elements `#9.1`, `#9.1.2` …, which gives the full tree of every front-panel cluster, however large. Controls and indicators are numbered separately.
+- **Repair and typedef names:** a cluster is matched by its element names against typedef clusters, front-panel clusters, cluster constants and complete wire types. A cluster cut short gets the full element list of a match whose names start the same and whose size is equal. A cluster whose names equal a typedef's gets the typedef name (`Settings.ctl{...}`). A second pass after the walk repeats this across the whole hierarchy.
+- Typedef paths in *List of SubVIs* are wrapped at a space or mid-word, so both joins are tried until a file exists.
+- JSON: each VI record has `typedefs` (name → tree) and `cluster_types` (one-line form → tree).
 
 ## Cross-VI analysis
 ### Effects
@@ -103,6 +112,7 @@ Each node gets **effects** from its name, class and terminal types:
   - Inside a Case or Event structure, a kind of work counts as always only when every live frame does it.
   - The "No Error" frame of an error case structure counts as the normal path.
   - Disabled frames of a Diagram Disable structure are skipped.
+- **Opposite-condition pairs (v3.1):** two boolean case structures on the same diagram whose selectors come from the same wire source, looking through `Not` nodes (each Not flips the polarity). For each signal value, the kinds of work done every time in the matching frames of both structures are joined; a kind done for both values (True side of one plus False side of the other, or True and True when one selector is inverted) counts as **always**. The loop's INFO line says which pair did it; outside loops an INFO line says so for the VI.
 
 ### Loop pace
 - **blocking:** a node that always waits and is not a plain Wait (ms);
@@ -111,6 +121,43 @@ Each node gets **effects** from its name, class and terminal types:
 - **free:** nothing waits.
 
 A loop is treated as **acquiring** when a DAQmx read or a sample-clock wait, or instrument/network I/O, runs on every iteration. It is **fast** when it is free, partial, or timed at 20 ms or less.
+
+## Communication map (v3.1)
+- **Operations** by node name: Obtain/Release Queue, Enqueue Element (also At Opposite End, Lossy), Dequeue Element, Preview, Flush; Obtain/Release Notifier, Send Notification, Wait on Notification; Create/Destroy/Generate User Event, Register For Events; channel writers/readers (subVIs under a `channel` path); actor-framework `Send ... Msg.vi`.
+- **Reference identity:** traced backwards from the reference input through wires, tunnels (both directions), shift registers, pass-through outputs (`queue out` → `queue`), unbundle-by-name fields, locals/globals, control-reference constants and exported subVIs (through what each subVI output carries). It stops at a name: the unbundled field, local, or the field it was bundled into at creation. A queue made by Obtain Queue is named by where its reference goes (the bundle field or VI output), or by its queue name; queues obtained by the same name are merged.
+- **Across subVIs:** every VI gets a list of operations whose reference, message or output may be one of its own inputs/outputs (`param`). At each call site those are replaced by the caller's wiring, so `Enqueue Message.vi` called with `"Start"` becomes a send of `"Start"` on the caller's queue, from the caller's loop.
+- **Messages:** the element/notification/event-data input is traced back to a constant, through Bundle (preferring fields named message/msg/command/state/name) and Select (both constants). Non-scalar constants show as `(data)`.
+- **Handlers:** from a Dequeue/Wait output, data is followed forwards (through tunnels, unbundles and simple string functions) to a case-structure selector; only the outermost such structure is kept. Each frame's selector values are the message names it handles. Its one-line summary lists its main subVIs and nodes and the kinds of work found by the effects analysis.
+- **Location:** `VI #loop [#case frame > …] > Sub.vi > … : node`.
+- **Top-level callers:** operations are collected from VIs that no other exported VI calls, so a folder export does not count a subVI twice.
+- **Not judged:** references that could not be traced (`?`, `(from …)`, `(input …)`) get no checks, and user events get no message-name checks (event data does not select a case).
+- **Checks:** sent but never received; received but never sent (CHECK for queues and notifiers, INFO for user events); created but never released (skipped when a release of that kind could not be traced, e.g. destroyed in a loop over an array); a constant message no case handles (WARN without Default, CHECK with Default); cases never sent as a constant (INFO).
+
+## gRPC (v3.1)
+- **.proto parser:** comments are removed, the text is split into tokens, and a small recursive-descent parser reads `syntax`, `package`, `import`, `option`, `message` (fields with labels, `map<K, V>`, `oneof`, nested messages and enums, `reserved`, field options), `enum` and `service` / `rpc` (with `stream` on either side and option blocks). Unknown statements are skipped up to `;` or a balanced `{...}`.
+- **Search:** the given file/folder, else the top-level VI's folder (4 levels down) and its parent folder, at most 50 files.
+- **grpc-labview names** (checked against a server and client generated by grpc-labview 1.7.0.1 into LabVIEW 2026): server API `Read Call Request`, `Write Call Response`, `Is Call Cancelled`, `Complete Call`, `Create Server`, `Start Server`, `Stop Server`, `Create And Register Server Event`, `Set Call Status`, template `Run Server`, `Start Sync`, `Start Async`; generated per-RPC VIs `RPC Method <Service> <rpc>`, `Get <Service> <rpc> Request`, `Set <Service> <rpc> Response`, `Bind RPC <Service> <rpc>` (the template's placeholder is `package_service_method`, and older versions used underscores, so `_`, `.` and spaces are treated alike); generated client VIs `<Service> <rpc>` (unary), `Begin <Service> <rpc>`, `<Service> <rpc> Read` / `Write`, `End <Service> <rpc>`; event cases `<Service> <rpc> gRPC UE` (async, in the RPC Method VI) and `<Server RPC Methods.Service rpc gRPC UE>` (sync, in Start Sync.vi), next to `... Internal UE` cases that are ignored; client API `Create Client`, `Close Client`, `Client Unary Call`, `Client Begin Server/Client/Bidirectional Streaming Call`, `Client Read From Stream`, `Client Write To Stream`, `Client Writes Complete`, `Client Complete (Client) Streaming Call`, `Client Cancel Call`.
+- **Matching:** a generated VI's `<…>` part equals or ends in `_<rpc>` (`<pkg>_<service>_<rpc>`, `<service>_<rpc>` or `<rpc>`). Event cases whose name contains the RPC name (not Value Change events) are synchronous handlers. Client calls match when a string constant wired to them ends in `/<rpc>`.
+- **Malleable VIs:** a call to a `.vim` instance has the subVI path `Caller.vi\<GUID>.vi`. It is named by its label (e.g. `Client Unary Call.vim`) and is not walked as a file.
+- **Handler summary:** the innermost case/event frame holding the Get Request call, the event case, or the whole RPC Method VI.
+- **Checks:** RPC with no handler (only when server code was found); handler event cases with nothing but their Event Data Node (template never filled in), reported only when every handler of that RPC (sync and async) is empty; a handler with no `Set … Response` (unary) or no stream message (server/bidirectional streaming), reported only when no handler of that RPC answers; generated VI with no RPC; created/started but no Stop Server; dialog in a handler (WARN); Wait of 500 ms or more, or Dequeue/Wait on Notification with no timeout in a handler; DAQ/file/instrument I/O in a handler (INFO); a streaming handler with a loop and no node named cancel/stop/complete/abort; a client that begins a streaming call and never completes or cancels it.
+
+## Primer (v3.1)
+`vi_export.json` starts with `readme`: what the tool is, how to read each part of the file, and the notation key. `vi_summary.txt` starts with a short version (READ ME FIRST). The JSON then has `app`, `roots`, `overview` (text), `communication`, `grpc`, `vis` and `errors`.
+
+## Documentation generator (v3.2)
+`vi_docs.py` reads `vi_export.json`, rebuilds the Context from the raw records (no LabVIEW), and uses the stored `communication` and `grpc` maps.
+- **Overview:** facts from the top VI's description and front panel, the kinds of work found by the effects analysis, message names from the handler cases, gRPC services and loop roles. Call tree: breadth-first from the top VIs, cut at 90 nodes. Modules: VI folders relative to their common folder, with call counts between folders.
+- **Patterns:** QMH (a queue whose receiver feeds a case structure), producer/consumer (sender and receiver loops differ), event-driven UI (an event structure with Value Change / mouse / key / panel-close events), state machine (an enum shift register and a case structure in one While Loop), FGV (run-once loop with uninitialized shift registers), user events, actor messages, gRPC server/client.
+- **Loop roles:** a gRPC request handler (event case `… gRPC UE`), a UI/event handler, a message handler (blocks on Dequeue or a notifier and has a non-error case structure), a consumer, acquisition (DAQ or instrument I/O every iteration), logging (file I/O every iteration), or a worker.
+- **Communication diagram:** every (VI, loop) that sends or receives is a node, grouped by VI. Each channel draws arrows from sender loops to receiver loops, labelled with the kind, the name and the number of distinct messages. gRPC clients point at the handler VIs.
+- **Message flow:** for each handler case structure, the cases are nodes. A send located in a case of the same structure (its location contains `#tag case "X"`) draws case X → handling case, otherwise external location → case. Messages that no case names go to the Default case.
+- **Logic block diagram:** a flowchart built from the model tree. Each diagram's main nodes form one action box. Case and event structures are decision nodes with one branch per live frame (at most 14), joining at a merge node. Loops are hexagons with their pace and a dotted "next iteration" edge; sibling loops fork and join. Sequences and Diagram Disable structures chain their live frames. Below 4 nesting levels the structure is summarised.
+- **Rendering:** Mermaid 11 runs in the page (`securityLevel: loose` for click links, `maxTextSize` 2,000,000, `maxEdges` 20,000). Diagrams render when their page is first shown, fit to the page width, and can be panned and zoomed (CSS transform on the SVG).
+- **Issues:** WARN/CHECK from the VI checks, the communication map and the gRPC map, each with a fix chosen by keyword (`FIXES` in `vi_docs.py`).
+
+## Window (v3.2)
+Tkinter with the ttk `clam` theme and two palettes (light, dark). Tabs: Run, Explorer, Checks, Communication, gRPC, Documentation. The outline is coloured line by line with regular expressions (skipped for pages over 600 kB). **Open existing export** loads `vi_export.json` through `vi_docs.load` and rebuilds the call tree from the subVI paths (`tree_entries`). The documentation is built in a background thread. Pages open in the default browser; for a page link, a small `_open.html` stub redirects to `index.html#page`, because Windows drops `#fragments` from file links.
 
 ## Checks
 **WARN**
@@ -147,6 +194,6 @@ A loop is treated as **acquiring** when a DAQmx read or a sample-clock wait, or 
 - Scalar coercions inside loops, with their types.
 
 ## Ideas for later
-- Detect work split across two case structures with opposite conditions.
+- Follow references stored in arrays (Index Array / Build Array of queues) in the communication map.
 - Flag a non-reentrant subVI called from two parallel loops (blocking contention).
 - List the property names that each property node reads or writes.

@@ -1,8 +1,8 @@
 # LV-Interpreter
 
-**VI Exporter v3** turns LabVIEW block diagrams into readable text. Built by Mad G.
+**VI Exporter v3.2** turns LabVIEW block diagrams into readable text and documentation. Built by Mad G.
 
-Point it at a top-level VI and it walks the whole subVI hierarchy. For every VI it writes an outline of every loop, case and event frame, with the dataflow between nodes and the data type on each wire, plus automatic checks for CPU load, timing, memory and resource problems. A person or an AI assistant can then review the code without opening LabVIEW.
+Point it at a top-level VI and it walks the whole subVI hierarchy. For every VI it writes an outline of every loop, case and event frame, with the dataflow between nodes and the data type on each wire, plus automatic checks for CPU load, timing, memory and resource problems. A person or an AI assistant can then review the code without opening LabVIEW. It also writes interactive documentation, with architecture, flow and logic diagrams, for people who need to understand the code.
 
 The exporter only reads VIs. It never changes or saves them.
 
@@ -12,6 +12,8 @@ The exporter only reads VIs. It never changes or saves them.
 - [Requirements](#requirements)
 - [Setup](#setup)
 - [Usage](#usage)
+- [Documentation](#documentation)
+- [gRPC](#grpc)
 - [Reading the outline](#reading-the-outline)
 - [Checks](#checks)
 - [How it works](#how-it-works)
@@ -36,14 +38,19 @@ The exporter only reads VIs. It never changes or saves them.
   - Property and invoke nodes fed by a reference show which control they act on.
 - **Runs checks that follow subVI calls.** A disk write, dialog or front-panel update inside a subVI is charged to the loop that calls it.
 - **Starts with an overview of the whole hierarchy:** the call tree, the WARN/CHECK count per VI, every issue, and how each While Loop is paced and what it does on every iteration.
+- **Shows full cluster contents.** Dataflow lines show `{element: type, ...}` on one line, and the VI header expands every cluster input and output element by element. A cluster that matches a project typedef is named after it (`Config.ctl{...}`).
+- **Maps communication between loops.** For every queue, notifier, user event, channel and actor message it lists who creates it, which loop sends which message names, which loop receives, which case handles each message, and a one-line summary of that case. References and message names are followed through subVIs (for example the QMH template's `Enqueue Message.vi` and `Dequeue Message.vi`).
+- **Maps gRPC services.** Give it a `.proto` file or folder (or let it search near the top-level VI). It parses services, RPCs, messages and enums in Python (no `protoc`), finds the [grpc-labview](https://github.com/ni/grpc-labview) server and client VIs in the hierarchy, and maps each RPC to the VI or event case that handles it.
+- **Writes documentation** (v3.2): an offline, interactive web page with an overview, the architecture (design patterns, parallel loops, a communication diagram, a module diagram), flow diagrams (message flows, startup to shutdown, gRPC requests), a logic block diagram and reference page for every VI, and every issue with a suggested fix. A Markdown copy is written too. See [Documentation](#documentation).
+- **Explains itself.** `vi_export.json` starts with a `readme` field (what the tool is, how to read the data, the notation key), and `vi_summary.txt` starts with a short version, so either file makes sense on its own.
 
 ## Example output
-The example below is the real output for a small made-up program. `Main.vi` reads DAQ data in a loop and calls `Logger.vi`, which writes to a file.
+The examples below are for a small made-up program. `Main.vi` reads DAQ data in a loop and calls `Logger.vi`, which writes to a file.
 
 The overview at the top of `vi_summary.txt`:
 ```
 OVERVIEW
-Exported by VI Exporter 3.0.0
+Exported by VI Exporter 3.1.0
 Top level: Main.vi
 VIs read: 2   errors: 0
 WARN = likely problem, CHECK = worth a look, INFO = how it works
@@ -64,6 +71,47 @@ ISSUES
 
 LOOPS  (how each While Loop is paced, and what runs on every iteration)
   Main.vi #2 While Loop: paced by #3 DAQmx Read (Analog 1D DBL 1Chan NSamp).vi; every iteration: DAQ (#3 DAQmx Read (Analog 1D DBL 1Chan NSamp).vi); file I/O (#4 Logger.vi > Write Delimited Spreadsheet (DBL).vi).
+
+COMMUNICATION  (queues, notifiers, user events, channels and messages between loops)
+  queue Data  (obtained by name Data)
+    loops: Main.vi #2 While Loop  ->  ?
+    created: Main.vi top level: #1 Obtain Queue
+    CHECK queue Data: sent to but nothing in the exported VIs receives from it.
+
+gRPC  (.proto services, and the grpc-labview VIs that serve or call them)
+  none found (no .proto file and no grpc-labview VIs)
+```
+
+A queued message handler (also made up): an event loop sends commands to a message loop through the template's `Enqueue Message.vi`.
+```
+COMMUNICATION  (queues, notifiers, user events, channels and messages between loops)
+  queue Cmd
+    loops: Rig.vi #3 While Loop  ->  Rig.vi #9 While Loop
+    created: Rig.vi top level > Create Queues.vi: #1 Obtain Queue
+    sends "Start": Rig.vi #3 While Loop [#4 event "Start": Value Change] > Enqueue Message.vi: #2 Enqueue Element
+    sends "Stop": Rig.vi #3 While Loop [#4 event "Stop": Value Change] > Enqueue Message.vi: #2 Enqueue Element
+    sends "Exit": Rig.vi #3 While Loop [#4 event "Panel Close?"] > Enqueue Message.vi: #2 Enqueue Element
+    receives: Rig.vi #9 While Loop > Dequeue Message.vi #3 Dequeue Element  -> Rig.vi #11 Case in #9 While Loop
+    handled in Rig.vi #11 Case in #9 While Loop:
+      [case "Start"] DAQmx Start Task.vi, Property "Running"  [DAQ, UI]
+      [case "Stop"] DAQmx Stop Task.vi  [DAQ]
+      [case "Calibrate"] Cal Table.vi, Write to Text File  [file I/O]
+      [case "Exit", Default] Release Queue
+    released: Rig.vi #9 While Loop [#11 case "Exit", Default]: #20 Release Queue
+    INFO  queue Cmd: case(s) Calibrate are never sent as a constant (they may be sent by name built at run time, or be unused).
+```
+
+A cluster input in a VI header, and the same cluster on a wire:
+```
+Cluster contents:
+  Settings (input): Settings.ctl of 3
+    rate: DBL
+    channels: 1D String
+    limits: cluster of 2
+      low: DBL
+      high: DBL
+
+    "Settings" -> #7 Unbundle By Name [input cluster]  <Settings.ctl{rate: DBL, channels: 1D String, limits: {low: DBL, high: DBL}}>
 ```
 
 The page for one VI:
@@ -113,23 +161,95 @@ CHECKS
 
 ## Usage
 ### Window
-1. Double-click `Run_VI_Exporter.bat`.
-2. **LabVIEW side** fills in by itself when the helper VIs are next to the app.
-3. Under **Target**, click **VI...** to pick the top-level VI, or **Folder...** to pick a folder of VIs.
-4. Press **Run**. The tree on the left shows **Overview (all VIs)** first, then the subVI hierarchy. Click a VI to see its outline.
-5. **Save JSON + text...** writes two files:
-   - `vi_summary.txt`: the overview plus every VI's outline. Use this one for a review.
-   - `vi_export.json`: all the raw data.
+Double-click `VI_Exporter.exe` or `Run_VI_Exporter.bat`. The window has six tabs:
 
-   **Copy summary** copies the page that is showing.
+| Tab | What it does |
+|---|---|
+| **Run** | Target VI or folder (with recent targets), optional `.proto` file or folder, output folder, helper VI folder. Press **Run export** (F5). With **Save and build documentation after the run** ticked, it then writes the export files and the documentation to the output folder. **Open existing export...** (Ctrl+O) loads a `vi_export.json` from an earlier run; this needs no LabVIEW. |
+| **Explorer** | The subVI hierarchy, with a filter box. Click a VI to see its outline. WARN, CHECK, INFO, `#tags`, strings, types and frame titles are coloured. **Find** searches the page. |
+| **Checks** | Every WARN, CHECK and INFO in one table. Filter by severity, by VI or by text. Selecting a row shows a suggested fix; double-clicking it opens that VI in Explorer. |
+| **Communication** | The communication map. |
+| **gRPC** | The gRPC map. |
+| **Documentation** | **Build documentation** (F7), **Open in browser**, **Open Markdown**, **Open folder**, and a list of the pages: double-click one to open it in the browser. |
 
-The window remembers its settings in `%USERPROFILE%\.vi_exporter.json`.
+**File > Save JSON + text...** (Ctrl+S) writes:
+- `vi_summary.txt`: a short primer, the overview (with the communication map and gRPC map), then every VI's outline. Use this one for a review.
+- `vi_export.json`: a `readme` primer first, then `overview`, `communication`, `grpc`, and the raw data of every VI (`vis`).
+
+**View > Light / dark theme** and the text size are remembered with the other settings in `%USERPROFILE%\.vi_exporter.json`.
+
+![Explorer tab](docs/images/gui_explorer.png)
+![Checks tab](docs/images/gui_checks.png)
 
 ### Command line
 ```
 python VI_Exporter.py "C:\path\to\Main.vi" "C:\path\to\output folder"
+python VI_Exporter.py "C:\path\to\Main.vi" "C:\path\to\output folder" --proto "C:\path\to\protos"
+python VI_Exporter.py "C:\path\to\Main.vi" "C:\path\to\output folder" --docs
+python vi_docs.py "C:\path\to\output folder\vi_export.json" "C:\path\to\docs folder"
 ```
-This prints the overview and every outline, and saves both files to the output folder if one is given. The target can also be a folder of VIs.
+This prints the overview and every outline, and saves both files to the output folder if one is given. The target can also be a folder of VIs. `--proto` takes a `.proto` file or a folder of them; without it the exporter searches near the top-level VI. `--docs` also writes the documentation to `<output folder>\docs`. `vi_docs.py` builds the documentation from an existing export without LabVIEW.
+
+## Documentation
+`vi_docs.py` turns `vi_export.json` into documentation for people who need to understand the code. It writes `index.html`, `mermaid.min.js` and `docs.md` to a folder. Open `index.html` in any browser; it works offline and sends nothing anywhere.
+
+| Page | Contents |
+|---|---|
+| **Overview** | What the application does, inferred from VI descriptions, front panels, messages and the work the VIs do. Top-level VI, size, WARN/CHECK counts, the call tree and a module (folder) diagram. |
+| **Architecture** | The design patterns found: QMH, producer/consumer, event-driven UI, state machine, FGV, user events, actor messages, gRPC server/client. Each parallel loop with its role and pace, and a communication diagram with loops as nodes and queues, notifiers, user events and gRPC calls as labelled arrows. |
+| **Flows** | Startup → run → shutdown. A message-flow diagram for every message handler: which loop or case sends which message to which case. A gRPC request sequence that marks RPCs that never reply. |
+| **gRPC** | Each RPC with its request and response fields, the VI or event case that handles it, and what that handler does. |
+| **Issues** | Every WARN and CHECK with a suggested fix, filterable by severity. |
+| **One page per VI** | Purpose, settings, callers and subVIs, inputs and outputs, cluster contents, a logic block diagram, loops, checks, and the full outline. |
+
+In the logic block diagram, case and event structures are decisions with one branch per frame, and each frame lists its main nodes and the kind of work it does. Loops show their pace. Sibling loops are drawn as parallel branches.
+
+In all diagrams you can drag to pan and use Ctrl+wheel or the buttons to zoom. Click a VI to open its page. The search box filters the VI list, and Enter searches every page. A Light/dark button switches the theme.
+
+The diagrams use [Mermaid](https://mermaid.js.org) 11 (MIT licence, `vendor/MERMAID_LICENSE.txt`), shipped in `vendor/mermaid.min.js` and built into the exe, so no internet connection is needed.
+
+Example pages for a made-up cryo-control project (a LabVIEW gRPC server built with grpc-labview and NI's QMH template):
+
+![Overview](docs/images/docs_overview.png)
+![Architecture](docs/images/docs_architecture.png)
+![Flows](docs/images/docs_flows.png)
+![A VI page with its logic block diagram](docs/images/docs_vi.png)
+
+## gRPC
+For a LabVIEW core served over gRPC with NI's [grpc-labview](https://github.com/ni/grpc-labview) toolkit:
+- **.proto parsing (no protoc):** package, imports, services, RPCs (unary, server streaming, client streaming, bidirectional), messages with their fields (`repeated`, `optional`, `map<>`, `oneof`, nested messages) and enums.
+- **Detection by VI name** (checked against code generated by grpc-labview 1.7.0.1): server API (`Create Server.vi`, `Start Server.vi`, `Stop Server.vi`, `Create And Register Server Event.vim`, `Read Call Request.vim`, `Write Call Response.vim`, `Is Call Cancelled.vi`, `Set Call Status.vi`, the template's `Run Server.vi`, `Start Sync.vi`, `Start Async.vi`), generated per-RPC VIs (`RPC Method <Service> <rpc>.vi`, `Get <Service> <rpc> Request.vi`, `Set <Service> <rpc> Response.vi`, `Bind RPC <Service> <rpc>.vi`; the older `<pkg>_<service>_<rpc>` form is matched too), generated client VIs (`<Service> <rpc>.vi`, `Begin/End <Service> <rpc>.vi`, `<Service> <rpc> Read/Write.vi`) and client API calls (`Create Client.vi`, `Client Unary Call.vim`, `Client Begin Server Streaming Call.vim`, `Client Read From Stream.vim`, `Client Write To Stream.vim`, `Client Complete Streaming Call.vi`, `Client Cancel Call.vi`, …). Calls to malleable VIs (`.vim` instances) are named by their label.
+- **RPC → handler:** the handler is the event case `<Service> <rpc> gRPC UE` in the generated `RPC Method <Service> <rpc>.vi` (asynchronous server) or in `Start Sync.vi` (synchronous server), plus any case that calls `Get <Service> <rpc> Request.vi`. `Bind RPC` and `Start Async` calls are listed as *registered*. The overview shows each handler's location and a one-line summary of what it does, plus the request and response fields.
+
+Made-up example:
+```
+gRPC  (.proto services, and the grpc-labview VIs that serve or call them)
+  .proto C:\Demo\cryo_demo.proto (package demo): 1 service(s), 3 rpc(s), 6 message(s), 1 enum(s)
+  rpc demo.Cryo/SetValve (ValveRequest) returns (ValveReply)  [unary]
+    request ValveRequest: string valve_id, bool open
+    response ValveReply: bool ok, string error
+    handled (get request): Server.vi #3 While Loop [#4 event "SetValve": User Event]: #5 Get demo_Cryo_SetValve Request.vi
+      does: #4 event "SetValve": User Event: Get demo_Cryo_SetValve Request.vi, Valve Write.vi, Set demo_Cryo_SetValve Response.vi  [DAQ]
+  rpc demo.Cryo/StreamTemps (StreamRequest) returns (TempSample)  [server streaming]
+    request StreamRequest: repeated string sensors, double period_s
+    response TempSample: map<string, double> kelvin, int64 timestamp_ns
+    handled (rpc method vi): RPC Method demo_Cryo_StreamTemps.vi
+      does: whole VI: Read Sensors.vi, Wait (ms)  [instrument/network I/O]
+  rpc demo.Cryo/GetStatus (google.protobuf.Empty) returns (Status)  [unary]
+    request google.protobuf.Empty: no fields
+    response Status: State state, repeated string alarms
+    handled: no handler found
+  server create: Server.vi top level: #1 Create Server.vi
+  server start: Server.vi top level: #2 Start Server.vi
+  server stop: none
+  CHECK gRPC streaming handler RPC Method demo_Cryo_StreamTemps.vi (StreamTemps) loops with no cancel/stop/complete check: a client that goes away leaves the stream running.
+  CHECK rpc demo.Cryo/GetStatus is in the .proto but no VI or event case in the export handles it.
+  CHECK gRPC handler RPC Method Cryo Reset.vi #9 event <Cryo Reset gRPC UE>: User Event is empty (the generated template was never filled in): the call gets no response.
+  CHECK a gRPC server is created/started but Stop Server is never called in the export: the port stays open after the app stops.
+```
+With no `.proto` file and no gRPC VIs, the section says `none found`.
+
+If the grpc-labview VIs live in vi.lib or user.lib, the calls to them are still found (by name), but their insides are only read when **Skip vi.lib, user.lib and instr.lib** is unticked.
 
 ## Reading the outline
 | In the outline | Meaning |
@@ -137,7 +257,7 @@ This prints the overview and every outline, and saves both files to the output f
 | `#5` | a node or structure, numbered in diagram order |
 | `"Name"` | a front-panel control or indicator terminal |
 | `[name]` | the terminal of the node that the wire connects to |
-| `<type>` | data type on the wire: `DBL`, `1D String`, `error`, `Cluster(5)`, `Enum{a, b, c, ...}`, `Queue ref`, `File ref`, … |
+| `<type>` | data type on the wire: `DBL`, `1D String`, `error`, `{rate: DBL, name: String}` (cluster; `+N more` when long), `Cfg.ctl{...}` (cluster from a typedef), `Enum{a, b, c, ...}`, `Queue ref`, `File ref`, … |
 | `const ...` | a constant and its value |
 | `SR "x"` | a shift register (`SR1`, `SR2`, … when unnamed) |
 | `(per element, #5)` | the data enters loop #5 one element per iteration (auto-indexing) |
@@ -171,6 +291,8 @@ This prints the overview and every outline, and saves both files to the output f
 - A reference opened on every iteration without a matching close in the loop.
 - An array or string that grows through a shift register.
 - A functional global (runs once, uninitialized shift registers) that is reentrant.
+- A message sent on a queue that no case handles, with no Default case.
+- A gRPC handler that opens a dialog, an error-handler dialog included.
 
 **CHECK**
 - A loop that waits only in some cases.
@@ -187,6 +309,9 @@ This prints the overview and every outline, and saves both files to the output f
 - A While Loop output tunnel that auto-indexes or concatenates, so memory grows while the loop runs.
 - Array coercions inside loops.
 - Time-critical or subroutine priority with debugging on.
+- A queue/notifier/user event that is sent to but never received, received from but never sent to, or created but never released.
+- A message handled only by the Default case.
+- gRPC: an RPC in the `.proto` with no handler; an RPC whose handler event cases are all still empty as generated (a project has a sync and an async handler per RPC and runs one, so one filled-in handler is enough); a handler that never calls `Set ... Response` or never sends a stream message; a generated handler VI that matches no RPC; a server started but never stopped; a long wait (500 ms or more) or a wait with no timeout inside a handler; a streaming handler that loops with no cancel/stop/complete check; a client streaming call that is never completed or cancelled.
 
 **INFO**
 - How each While Loop is paced: a blocking node, `Wait (ms)` with its value, waits only in some cases, or nothing.
@@ -194,6 +319,9 @@ This prints the overview and every outline, and saves both files to the output f
 - A Dequeue timeout left at -1.
 - Opens closed elsewhere in the hierarchy.
 - Scalar coercions inside loops.
+- Work split across two boolean case structures on the same signal (or its Not), counted as done every time.
+- Message cases that are never sent as a constant.
+- DAQ, file or instrument I/O inside a gRPC handler.
 
 ## How it works
 1. Python (pywin32) drives LabVIEW through its ActiveX server (`LabVIEW.Application`).
@@ -206,14 +334,18 @@ This prints the overview and every outline, and saves both files to the output f
    - maps wires to the objects they join;
    - follows data through tunnels;
    - writes the outline;
-   - runs the checks across all exported VIs, which is how work inside subVIs is charged to the calling loop.
+   - runs the checks across all exported VIs, which is how work inside subVIs is charged to the calling loop;
+   - builds the communication map and the gRPC map.
 
 [docs/DESIGN.md](docs/DESIGN.md) has the details, including how to rebuild the two helper VIs.
 
 ## Repository files
 | File | What it is |
 |---|---|
-| `VI_Exporter.py` | the app: window, command line, outline and checks |
+| `VI_Exporter.py` | the app: window, command line, outline, checks, communication map, `.proto` parser and gRPC map |
+| `vi_docs.py` | documentation generator (`vi_export.json` → interactive HTML + Markdown) |
+| `vendor/mermaid.min.js` | Mermaid diagram library (MIT, `vendor/MERMAID_LICENSE.txt`) used offline by the documentation |
+| `docs/images/` | screenshots of a made-up example project |
 | `VD_Objects.vi` | LabVIEW helper: every object on a block diagram |
 | `VD_Wires.vi` | LabVIEW helper: every wire, with its terminals and data types |
 | `Run_VI_Exporter.bat` | starts the app; installs pywin32 on the first run |
@@ -222,19 +354,48 @@ This prints the overview and every outline, and saves both files to the output f
 | `docs/DESIGN.md` | design notes and how to rebuild the helper VIs |
 
 ## Building an .exe
-Run `Build_EXE.bat`. It installs PyInstaller and writes `VI_Exporter.exe` into the folder. Keep `VD_Objects.vi` and `VD_Wires.vi` next to the exe.
+Run `Build_EXE.bat`. It installs PyInstaller and writes `VI_Exporter.exe` into the folder. The documentation generator and Mermaid are built into the exe. Keep `VD_Objects.vi` and `VD_Wires.vi` next to the exe.
 
 Windows Smart App Control, or a company application-control policy, may block a freshly built exe that isn't signed. If that happens, use `Run_VI_Exporter.bat`. The exe isn't committed to the repo; attach it to a GitHub Release if you want to share it.
 
 ## Known limits
 - Library VIs (vi.lib, user.lib, instr.lib) are judged by their names only; their insides are not exported.
-- Work split across two case structures with opposite conditions is reported as "in some cases", even if one of the two always runs.
+- Opposite-condition pairs are found only for boolean case structures on the same diagram fed by the same wire (or its Not).
 - The properties a property node reads or writes appear only as terminal names on its wires.
-- Type descriptions are cut at 600 characters, so a very large cluster shows as `Cluster(n)` without its element names.
+- Wire type descriptions are cut at 600 characters. A large cluster is completed from a typedef, a control, a constant or another wire with the same element names; otherwise its line ends in `+N more`. Front-panel clusters are always shown in full.
+- The communication map follows references through wires, tunnels, shift registers, bundles/unbundles by name, locals and exported subVIs. Message names are found when they are constants (or a Select of two constants); names built at run time show as `(from ...)`.
+- gRPC handlers are matched by VI and event-case names, so renamed generated VIs or events are not recognised. The names were checked against a project generated by grpc-labview 1.7.0.1; other versions may name things differently.
 - Frame names are matched to structures in diagram order. If NI's frame-name VI is not available, frames are numbered instead.
 - Password-protected VIs have no readable block diagram.
+- The documentation's "what the application does" and loop roles are inferred from names, descriptions and node kinds. Read them as a starting point, not a specification.
+- Very large VIs make wide logic diagrams. Up to 14 frames per structure and 4 nesting levels are drawn; the full outline is on the same page.
 
 ## Version history
+**3.2.0** (December 2026)
+- New:
+  - documentation generator (`vi_docs.py`): an interactive offline HTML site and Markdown with overview, architecture, flow and logic diagrams, VI reference pages and issues with fixes; built from the window, with `--docs`, or from an existing `vi_export.json`;
+  - reworked window: tabs (Run, Explorer, Checks, Communication, gRPC, Documentation), a checks table with filters and suggested fixes, syntax colouring and find in the outline, recent targets, output folder, light/dark theme, an About box, and opening an existing export without LabVIEW.
+
+**3.1.0** (December 2026)
+- New:
+  - full cluster contents (one-line form on wires, expanded form in the VI header and JSON), with typedef names;
+  - opposite-condition case pairs counted as every iteration;
+  - communication map of queues, notifiers, user events, channels and actor messages, with the case that handles each message;
+  - primer at the top of `vi_export.json` and `vi_summary.txt`;
+  - gRPC: `.proto` parser, grpc-labview server/client detection (names checked against code generated by grpc-labview 1.7.0.1), RPC-to-handler map and checks; `.proto` picker in the window and `--proto` on the command line;
+  - calls to malleable-VI (`.vim`) instances are named by their label and are no longer opened as files;
+  - tested end to end on a generated stand-in project (a LabVIEW gRPC server and a Python client).
+- Fixed (found on that project and on NI's QMH template):
+  - a folder export no longer counts subVIs as separate top-level callers in the communication map;
+  - `Unregister For Events` is no longer counted as a `Register For Events`, in the map or in the open/close balance;
+  - the QMH template's `Message` pin is used as the message name, not `Message Data`;
+  - the legacy `Create Notifier.vi` and `Destroy Notifier.vi` are recognised;
+  - no message-name checks for user events, and no checks at all for references that could not be traced;
+  - a user event that is registered but never generated is INFO, not CHECK;
+  - an output left unwired only in the Error case of an error case structure is no longer flagged;
+  - a case output that only stops the loop (the usual way to exit from one case) is INFO, not CHECK.
+- The helper VIs are unchanged from v3.
+
 **3.0.0** (December 2026)
 - New:
   - wire data types and typed coercions;

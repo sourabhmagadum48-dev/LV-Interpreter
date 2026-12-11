@@ -14,14 +14,23 @@ The saved summary starts with an overview of the whole hierarchy.
 v3: wire data types, auto-indexing/concatenating tunnels, targets of
 reference-based property nodes, cross-VI loop profiles, hierarchy-wide
 open/close balance, overview page.
+v3.1: full cluster contents (with typedef names), opposite-condition case pairs,
+communication map (queues, notifiers, user events, channels, messages and the
+cases that handle them), a primer at the top of the outputs, and gRPC support
+(.proto parser, grpc-labview server/client detection, RPC-to-handler map, checks).
+v3.2: documentation generator (vi_docs.py: interactive offline HTML + Markdown with
+architecture, flow and logic diagrams) and a reworked window (tabs, checks table,
+syntax colouring, search, light/dark theme, open an existing export).
 
 Keep VD_Objects.vi and VD_Wires.vi in the SAME folder as this file (or in a
 'LabVIEW' subfolder). LabVIEW's own VI Scripting VIs (shipped with LabVIEW)
 are used for case/event frame names.
 
 Run with no arguments for the window.  Headless use:
-  python VI_Exporter.py <top-level VI or folder> [output folder]
+  python VI_Exporter.py <top-level VI or folder> [output folder] [--proto <file or folder>] [--docs]
+Documentation from an existing export:  python vi_docs.py <vi_export.json> <output folder>
 """
+import html
 import json
 import ntpath
 import os
@@ -34,7 +43,7 @@ import traceback
 from collections import Counter
 
 APP = "VI Exporter"
-VERSION = "3.0.0"
+VERSION = "3.2.0"
 AUTHOR = "Mad G"
 CREDIT = f"Built by {AUTHOR}"
 
@@ -175,9 +184,32 @@ class LabVIEW:
                 names = self._names(vi)
             except Exception:
                 pass
+            step = "typedefs"
+            typedefs = {}
+            for p in ctl_paths(text):
+                tr = self.typedef(p)
+                if tr is not None:
+                    typedefs[ntpath.basename(p)] = tr
         except Exception as e:
             raise RuntimeError(f"{step} failed: {type(e).__name__}: {e}") from e
-        return make_record(vi_path, props, text, objects, wires, names)
+        return make_record(vi_path, props, text, objects, wires, names, typedefs)
+
+    def typedef(self, path):
+        """Type tree of a cluster typedef (.ctl), from its Print to Text; None if not a cluster."""
+        cache = self.__dict__.setdefault("_ctl", {})
+        if path not in cache:
+            cache[path] = None
+            try:
+                tmp = os.path.join(self.tmp, "ctl.txt")
+                self._call(self._open(path), "PrintVIToText", tmp, False, 4)
+                with open(tmp, "rb") as f:
+                    ctl = parse_controls(f.read().decode("mbcs" if os.name == "nt" else "latin-1", "replace"))
+                tr = print_tree(ctl[0]) if ctl else None
+                if tr is not None and tr["k"] == "cluster" and not is_error_cluster(tr):
+                    cache[path] = tr
+            except Exception:
+                pass
+        return cache[path]
 
 
 def plain(v):
@@ -192,27 +224,66 @@ def plain(v):
 VOID_XML = "<Default>"
 
 
-def make_record(vi_path, props, text, objects, wires, names):
+def ctl_paths(text):
+    """Paths of the non-library typedefs (.ctl) in a Print to Text 'List of SubVIs'.
+    LabVIEW wraps long paths at a space or mid-word, so both joins are tried."""
+    t = (text or "").replace("\r\n", "\n")
+    i = t.find("List of SubVIs")
+    if i < 0:
+        return []
+    out = []
+    for block in t[i:].split("\n---\n"):
+        lines = [x for x in block.split("\n") if x.strip()]
+        if not lines or not lines[-1].lower().endswith(".ctl") or ":\\" not in lines[0]:
+            continue
+        cands = [lines[0]]
+        for piece in lines[1:]:
+            cands = [c + j + piece for c in cands for j in ("", " ")][:64]
+        hit = next((c for c in cands if os.path.isfile(c)), "")
+        if hit and not is_library(hit) and hit not in out:
+            out.append(hit)
+    return out
+
+
+def make_record(vi_path, props, text, objects, wires, names, typedefs=None):
     """Raw helper output -> compact record (constants keep their XML; wire types are
-    reduced to short names like 'DBL' or '1D String')."""
+    reduced to one-line names like 'DBL', '1D String' or '{rate: DBL, name: String}').
+    Clusters cut short by the helper's 600-character limit are completed from typedefs,
+    front-panel controls, constants or other wires of the same VI when their element names match."""
+    typedefs = typedefs or {}
     objs = []
     for row in plain(objects) or []:
         row = list(row) + [None] * 11
         if row[3] and VOID_XML in str(row[3]):
             row[3] = ""                                   # not a constant
         objs.append(row[:11])
-    ws = []
-    for w in plain(wires) or []:
-        terms = _wire_terms(w)
+    raw = [[list(t) + [None] * 7 for t in _wire_terms(w)] for w in plain(wires) or []]
+    trees = {}
+    for ts in raw:
+        for t in ts:
+            if t[6] and str(t[6]) not in trees:
+                trees[str(t[6])] = type_tree(t[6])
+    known = [(_sig(tr), tr, name) for name, tr in typedefs.items()]
+    more = [print_tree(c) for c in parse_controls(text)] + \
+           [type_tree(r[3]) for r in objs if r[3] and "<Cluster>" in str(r[3])] + list(trees.values())
+    known += [(_sig(c), c, "") for tr in more for c in _clusters(tr) if not c.get("trunc") and _sig(c)]
+    cluster_types, ws = {}, []
+    for ts in raw:
         out = []
-        for t in terms:
-            t = list(t) + [None] * 7
-            t[6] = compact_type(t[6]) if t[6] else ""
+        for t in ts:
+            tr = trees.get(str(t[6])) if t[6] else None
+            if tr is not None:
+                fix_tree(tr, known)
+                t[6] = type_line(tr)
+                if any(not is_error_cluster(c) for c in _clusters(tr)):
+                    cluster_types.setdefault(t[6], tr)
+            else:
+                t[6] = ""
             out.append(t[:7])
         ws.append([out])
     return {"name": ntpath.basename(vi_path), "path": vi_path, "props": props or {},
             "print": text or "", "objects": objs, "wires": ws,
-            "frames": plain(names) or []}
+            "frames": plain(names) or [], "typedefs": typedefs, "cluster_types": cluster_types}
 
 
 # ------------------------------------------------------------ data types
@@ -239,6 +310,7 @@ def _close_at(toks, i, tag):
 
 
 def _type_desc(tag, dims, nelts, choices, cls, refkind, kids):
+    """Short name of a scalar type (clusters and arrays are handled by type_line)."""
     if tag in _NUM_TAGS:
         return tag
     if tag == "Boolean":
@@ -249,12 +321,6 @@ def _type_desc(tag, dims, nelts, choices, cls, refkind, kids):
         if choices:
             return "Enum{" + ", ".join(choices[:3]) + (", ..." if len(choices) > 3 else "") + "}"
         return "Enum"
-    if tag == "Array":
-        return f"{max(dims, 1)}D {kids[0] if kids else '?'}"
-    if tag == "Cluster":
-        if kids[:3] == ["Bool", "I32", "String"] and nelts == 3:
-            return "error"
-        return f"Cluster({nelts})" if nelts else "Cluster"
     if tag == "Refnum":
         return _REF_KIND.get(refkind, f"{refkind} ref" if refkind else "ref")
     if tag == "Object":
@@ -266,52 +332,152 @@ def _type_desc(tag, dims, nelts, choices, cls, refkind, kids):
     return tag
 
 
+# A type tree is a dict: {"k": "scalar"|"array"|"cluster", "n": element name, "d": short name
+# (scalars), "dims"/"of" (arrays), "e": elements, "nelts", "trunc" (clusters), "typedef"}.
 def _parse_type(toks, i, depth=0):
+    """Type tree of the element opened at toks[i]."""
     if i >= len(toks) or toks[i][0]:
-        return "", i + 1
+        return {"k": "scalar", "n": "", "d": ""}, i + 1
     tag = toks[i][1]
     i += 1
-    dims, nelts, choices, cls, refkind, kids = 0, None, [], "", "", []
+    dims, nelts, choices, cls, refkind, kids, name = 0, None, [], "", "", [], ""
+    done = False
     while i < len(toks):
         closing, t, text = toks[i]
         if closing:
-            if t == tag:
-                return _type_desc(tag, dims, nelts, choices, cls, refkind, kids), i + 1
             i += 1
+            if t == tag:
+                done = True
+                break
             continue
         if t in _TYPE_META or t == "Default":
-            if t == "Dimsize":
+            if t == "Name":
+                name = html.unescape(text.strip())
+            elif t == "Dimsize":
                 dims += 1
             elif t == "NumElts":
                 nelts = _int(text.strip(), None)
             elif t == "Choice":
-                choices.append(text.strip())
+                choices.append(html.unescape(text.strip()))
             elif t == "Class":
                 cls = text.strip()
             elif t == "RefKind":
                 refkind = text.strip()
             i = _close_at(toks, i, t)
             continue
-        if depth < 4 and len(kids) < 3:
+        if depth < 8:
             d, i = _parse_type(toks, i, depth + 1)
             kids.append(d)
         else:
             i = _close_at(toks, i, t)
-    return _type_desc(tag, dims, nelts, choices, cls, refkind, kids), i
+    if tag == "Array":
+        return {"k": "array", "n": name, "dims": max(dims, 1),
+                "of": kids[0] if kids else {"k": "scalar", "n": "", "d": "?"}}, i
+    if tag == "Cluster":
+        n = nelts if nelts is not None else len(kids)
+        return {"k": "cluster", "n": name, "e": kids, "nelts": n,
+                "trunc": not done or len(kids) < n}, i
+    return {"k": "scalar", "n": name, "d": _type_desc(tag, dims, nelts, choices, cls, refkind, kids)}, i
 
 
-def compact_type(xml):
-    """'<LvVariant><Name>Data Type</Name><Array>...<DBL>' -> '1D DBL'. Works on truncated XML."""
+def type_tree(xml):
+    """Type XML from LabVIEW (may be cut short) -> type tree, or None."""
     toks = [(m.group(1) == "/", m.group(2), m.group(3)) for m in _TYPE_TOKEN.finditer(str(xml))]
     if not toks:
-        return ""
+        return None
     i = 0
     if toks[0][1] == "LvVariant" and not toks[0][0]:
         i = 1
         while i < len(toks) and not toks[i][0] and toks[i][1] in ("Name", "Val"):
             i = _close_at(toks, i, toks[i][1])
-    desc, _ = _parse_type(toks, i)
-    return desc
+    return _parse_type(toks, i)[0]
+
+
+def is_error_cluster(tr):
+    e = tr.get("e") or []
+    return tr.get("k") == "cluster" and tr.get("nelts") == 3 and \
+        [x.get("n", "").lower() for x in e] == ["status", "code", "source"]
+
+
+def type_line(tr, depth=0, width=6):
+    """One-line form: '1D DBL', 'error', 'Cfg.ctl{rate: DBL, chans: 1D String, +3 more}'."""
+    if not tr:
+        return ""
+    if tr["k"] == "scalar":
+        return tr.get("d", "")
+    if tr["k"] == "array":
+        return f"{tr['dims']}D {type_line(tr['of'], depth, width)}"
+    if is_error_cluster(tr):
+        return "error"
+    td = tr.get("typedef", "")
+    if depth >= 2:
+        return td or f"Cluster({tr['nelts']})"
+    parts = [f"{e.get('n') or '?'}: {type_line(e, depth + 1, 4)}" for e in tr["e"][:width]]
+    rest = tr["nelts"] - min(len(tr["e"]), width)
+    if rest > 0:
+        parts.append(f"+{rest} more")
+    elif tr.get("trunc"):
+        parts.append("...")
+    return f"{td}{{{', '.join(parts)}}}"
+
+
+def type_lines(tr, ind="  "):
+    """Full expanded form, one element per line (for VI headers)."""
+    out = []
+    for e in tr.get("e") or ():
+        k = e.get("k")
+        if k == "cluster" and not is_error_cluster(e):
+            out.append(f"{ind}{e.get('n') or '?'}: {e.get('typedef') or 'cluster'} of {e['nelts']}")
+            out += type_lines(e, ind + "  ")
+        elif k == "array" and e["of"].get("k") == "cluster" and not is_error_cluster(e["of"]):
+            of = e["of"]
+            out.append(f"{ind}{e.get('n') or '?'}: {e['dims']}D array of {of.get('typedef') or 'cluster'}"
+                       f" of {of['nelts']}")
+            out += type_lines(of, ind + "  ")
+        else:
+            out.append(f"{ind}{e.get('n') or '?'}: {type_line(e, 2)}")
+    if tr.get("trunc") and len(tr.get("e") or ()) < tr.get("nelts", 0):
+        out.append(f"{ind}... ({tr['nelts'] - len(tr['e'])} more, not readable)")
+    return out
+
+
+def compact_type(xml):
+    """'<LvVariant><Name>Data Type</Name><Array>...<DBL>' -> '1D DBL'. Works on truncated XML."""
+    return type_line(type_tree(xml))
+
+
+def _sig(tr):
+    """Element names of a cluster (used to match typedefs and to repair cut-short types)."""
+    return tuple((e.get("n") or "").lower() for e in tr.get("e") or ())
+
+
+def _clusters(tr):
+    """Every cluster inside a type tree (itself included)."""
+    if not tr:
+        return []
+    if tr["k"] == "cluster":
+        return [tr] + [c for e in tr["e"] for c in _clusters(e)]
+    if tr["k"] == "array":
+        return _clusters(tr["of"])
+    return []
+
+
+def fix_tree(tr, known):
+    """Name typedefs and fill in clusters cut short by the 600-character XML limit.
+    known: [(signature, tree, typedef name)] of complete clusters."""
+    for c in _clusters(tr):
+        sig = _sig(c)
+        if not sig:
+            continue
+        for ksig, ktree, td in known:
+            if len(ksig) != c["nelts"] or ksig[:len(sig)] != sig:
+                continue
+            if c.get("trunc") and ktree is not None and not ktree.get("trunc"):
+                c["e"], c["trunc"] = ktree["e"], False
+            if td and _sig(c) == ksig:
+                c["typedef"] = td
+            break
+    return tr
 
 
 # ------------------------------------------------------------ basic types
@@ -381,7 +547,7 @@ def short_type(t):
 def parse_controls(text):
     """Top-level controls and indicators from LabVIEW's Print VI to Text."""
     lines = (text or "").replace("\r\n", "\n").split("\n")
-    out, cur, mode = [], None, None
+    out, cur, mode, ids = [], None, None, {}
     on = False
     for raw in lines:
         s = raw.strip()
@@ -395,16 +561,19 @@ def parse_controls(text):
             break
         m = _ENTRY.match(s)
         if m:
-            cur = None
-            if "." in m.group(2):
-                mode = None
-                continue                                   # cluster element: skip
             name = m.group(3).strip()
             cap = re.match(r"^(.*)\[(.*)\]$", name)
             if cap and cap.group(1).strip():
                 name = cap.group(1).strip()
-            cur = {"name": name, "indicator": m.group(1) == "Indicator", "type": ""}
-            out.append(cur)
+            cur = {"name": name, "indicator": m.group(1) == "Indicator", "type": "", "elems": []}
+            num = (m.group(1), m.group(2))                # controls and indicators number apart
+            ids[num] = cur
+            if "." in num[1]:                              # cluster/array element: nest it
+                parent = ids.get((num[0], num[1].rsplit(".", 1)[0]))
+                if parent is not None:
+                    parent["elems"].append(cur)
+            else:
+                out.append(cur)
             mode = "name"
             continue
         if cur is None:
@@ -418,9 +587,30 @@ def parse_controls(text):
             cur["type"] += " " + s
         elif mode == "type":
             mode = None
-    for c in out:
+    for c in ids.values():
         c["type"] = short_type(c["type"])
     return out
+
+
+_PRINT_SCALAR = {"Boolean": "Bool", "Time Stamp": "Timestamp", "file path": "Path",
+                 "byte stream file reference": "File ref"}
+
+
+def print_tree(c):
+    """A control from parse_controls -> type tree (same form as type_tree)."""
+    t = c.get("type", "")
+    kids = c.get("elems") or []
+    m = re.match(r"^(\d)D array of", t)
+    if m:
+        of = print_tree(kids[0]) if kids else {"k": "scalar", "n": "", "d": short_type(t[m.end():])}
+        return {"k": "array", "n": c["name"], "dims": int(m.group(1)), "of": of}
+    if t.startswith("Cluster("):
+        return {"k": "cluster", "n": c["name"], "e": [print_tree(k) for k in kids],
+                "nelts": _int(t[8:-1], len(kids)), "trunc": False}
+    d = _PRINT_SCALAR.get(t, t)
+    if d.startswith("Waveform"):
+        d = "Waveform " + d[9:-1] if "(" in d else "Waveform"
+    return {"k": "scalar", "n": c["name"], "d": d}
 
 
 # ------------------------------------------------------------ value cleanup
@@ -853,7 +1043,7 @@ class Describer:
             names = sorted({x.name for x in o.terms if x.name})
             return f'{t}{o.cls.lower()} "{names[0] if names else "?"}"'
         if o.subvi:
-            base = ntpath.basename(o.subvi)
+            base = sub_name(o)
             if not base.lower().endswith((".vi", ".vim", ".vit")) and o.label:
                 return f"{t}{o.label} (Express VI)"          # path is 'Caller.vi\0'
             return f"{t}{base}"
@@ -1158,18 +1348,43 @@ PAIRS = [("Obtain Queue", "Release Queue"), ("Obtain Notifier", "Release Notifie
 GROWERS = ("build array", "insert into array", "concatenate strings", "append")
 
 
+def is_instance_path(p):
+    r"""'Caller.vi\<GUID>.vi': a malleable-VI (.vim) instance inside its caller, not a file.
+    (Express VIs, 'Caller.vi\0', are not: they have no .vi name.)"""
+    return ntpath.dirname(p or "").lower().endswith((".vi", ".vim", ".vit")) and \
+        ntpath.basename(p or "").lower().endswith((".vi", ".vim"))
+
+
+def sub_name(o):
+    """File name of a subVI call; for a .vim instance its label (e.g. 'Client Unary Call.vim')."""
+    base = ntpath.basename(o.subvi)
+    if is_instance_path(o.subvi) and o.label:
+        return o.label if o.label.lower().endswith((".vi", ".vim")) else o.label + ".vim"
+    return base
+
+
 def node_text(o):
     """Lower-case name of a node for keyword matching: label, subVI file name, class."""
-    bits = [o.label, ntpath.basename(o.subvi), o.objclass]
+    bits = [o.label, sub_name(o) if o.subvi else "", o.objclass]
     if o.cls == "SharedVariableDynamicOpen":
         bits.append("open variable connection")
     return " ".join(filter(None, bits)).lower()
 
 
+def pair_text(o):
+    """node_text for open/close counting. A Register For Events fed an existing registration refnum
+    re-registers it (no new registration to unregister), so it is not counted as an opener."""
+    txt = node_text(o)
+    if "register for events" in txt and "unregister" not in txt and \
+            any(not t.source and t.wire and "registration" in t.name.lower() for t in o.terms):
+        return ""
+    return txt
+
+
 def pair_of(txt, closer=False):
     """Index in PAIRS of the opener (or closer) named in txt, or None."""
     for i, (a, b) in enumerate(PAIRS):
-        if (b if closer else a).lower() in txt:
+        if (b if closer else a).lower() in txt and (closer or b.lower() not in txt):
             return i
     return None
 
@@ -1234,12 +1449,12 @@ def error_case(s):
     return s.cls == "CaseStructure" and any(n.strip().lower() == "no error" for n in s.names)
 
 
-def diagram_effects(diag, node_effects):
+def diagram_effects(diag, node_effects, notes=None):
     """[(kind, text, always, node)] for a diagram and every structure inside it.
     node_effects(o) -> [(kind, text, always)] for one node.
     always = happens every time the diagram runs. Inside a case/event structure that is only
     so when every frame does that kind of work, or in the 'No Error' frame of an error case."""
-    out = []
+    out, cases = [], []
     for o in diag.kids:
         if not o.tag:
             continue
@@ -1248,7 +1463,8 @@ def diagram_effects(diag, node_effects):
             continue
         if o.cls in ("EventStructure", "TimedLoop"):     # these wait by themselves
             out.append(("wait", kind(o), True, o))
-        frames = [(i, diagram_effects(f, node_effects)) for i, f in enumerate(o.frames) if frame_live(o, i)]
+        frames = [(i, diagram_effects(f, node_effects, notes)) for i, f in enumerate(o.frames)
+                  if frame_live(o, i)]
         if o.cls not in CONDITIONAL:
             for _, effs in frames:
                 out += effs
@@ -1259,9 +1475,75 @@ def diagram_effects(diag, node_effects):
         else:
             kinds = [{k for k, _, a, _ in effs if a} for _, effs in frames]
             common = set.intersection(*kinds) if kinds else set()
+            cases.append((o, frames, common, len(out)))
             for _, effs in frames:
                 out += [(k, t, a and k in common, n) for k, t, a, n in effs]
+    # Work split across two boolean cases switched by the same signal (or its Not): the True
+    # side of one plus the False side of the other runs on every pass.
+    sig = {o.uid: bool_selector(o, diag) for o, _, _, _ in cases}
+    extra = {}
+    for a in range(len(cases)):
+        for b in range(a + 1, len(cases)):
+            (s1, f1, c1, _), (s2, f2, c2, _) = cases[a], cases[b]
+            g1, g2 = sig[s1.uid], sig[s2.uid]
+            if not g1 or not g2 or g1[0] is not g2[0]:
+                continue
+            by = {}                                      # signal value -> kinds done every time
+            for s, frames, inv in ((s1, f1, g1[1]), (s2, f2, g2[1])):
+                for i, effs in frames:
+                    v = _bool_frame(s, i)
+                    if v is not None:
+                        by.setdefault(v != inv, set()).update(k for k, _, al, _ in effs if al)
+            both = (by.get(True, set()) & by.get(False, set())) - c1 - c2 - {"wait"}
+            if both:
+                extra.setdefault(s1.uid, set()).update(both)
+                extra.setdefault(s2.uid, set()).update(both)
+                if notes is not None:
+                    notes.append(f"{s1.tag}/{s2.tag} opposite cases together do "
+                                 f"{', '.join(sorted(both))} every time")
+    if extra:
+        for o, frames, common, _ in cases:
+            add = extra.get(o.uid)
+            if not add:
+                continue
+            ids = {id(n) for _, effs in frames for *_, n in effs}
+            out = [(k, t, a or (k in add and _always_in_frame(frames, n, k)), n) if id(n) in ids else
+                   (k, t, a, n) for k, t, a, n in out]
     return out
+
+
+def _always_in_frame(frames, node, kind_):
+    """True when node does kind_ unconditionally inside its own frame."""
+    return any(n is node and k == kind_ and al for _, effs in frames for k, _, al, n in effs)
+
+
+def _bool_frame(s, i):
+    """True/False for a frame of a boolean case structure, else None."""
+    nm = (s.names[i] if i < len(s.names) else "").strip().strip('"').lower()
+    return {"true": True, "false": False}.get(nm.replace(", default", "").strip())
+
+
+def bool_selector(s, diag):
+    """(source terminal, inverted) of the signal that switches a boolean case structure, or None.
+    A Not in front of the selector is looked through, flipping 'inverted'."""
+    if s.cls != "CaseStructure" or sorted(_bool_frame(s, i) for i in range(len(s.frames))
+                                          if _bool_frame(s, i) is not None) != [False, True]:
+        return None
+    sel = next((k for k in s.kids if k.cls == "Tunnel"), None)
+    t = next((t for t in (sel.terms if sel else []) if not t.source and t.wire and t.wire.src), None)
+    if t is None:
+        return None
+    src, inv = t.wire.src, False
+    for _ in range(4):
+        ep = src.obj.parent if src.obj is not None and src.obj.parent is not None and \
+            not src.obj.parent.is_diagram else None
+        if ep is None or ep.label.lower() != "not":
+            break
+        x = next((u for u in ep.terms if not u.source and u.wire and u.wire.src), None)
+        if x is None:
+            break
+        src, inv = x.wire.src, not inv
+    return src, inv
 
 
 def _pkey(path):
@@ -1272,14 +1554,38 @@ class Context:
     """Everything read in one run: the models, what each VI does (through its subVIs too),
     and hierarchy-wide counts. Used by the cross-VI checks and the overview."""
 
-    def __init__(self, results, errors=None, roots=(), tree=None):
+    def __init__(self, results, errors=None, roots=(), tree=None, proto=None):
         self.results = results
+        self.proto = proto or []
+        self._grpc = None
         self.errors = errors or {}
         self.roots = list(roots)
         self.tree = tree or []
         self.by_path = {_pkey(r.get("path")): k for k, r in results.items()}
         self._models, self._desc, self._eff, self._checks, self._busy = {}, {}, {}, {}, set()
         self._pairs = None
+        self._comm = None
+
+    def grpc(self):
+        """gRPC map (built once)."""
+        if self._grpc is None:
+            try:
+                self._grpc = GrpcMap(self).build()
+            except Exception:
+                self._grpc = {"proto_files": [], "server": {}, "services": [], "clients": [], "generated_vis": [],
+                              "checks": ["CHECK gRPC map failed: " + traceback.format_exc().splitlines()[-1]]}
+        return self._grpc
+
+    def comm(self):
+        """Communication map (built once)."""
+        if self._comm is None:
+            try:
+                self._comm = CommMap(self).build()
+            except Exception:
+                self._comm = [{"kind": "error", "name": "communication map failed", "created": [],
+                               "senders": [], "receivers": [], "released": [], "handlers": [],
+                               "checks": ["CHECK " + traceback.format_exc().splitlines()[-1]]}]
+        return self._comm
 
     def key_of(self, path):
         return self.by_path.get(_pkey(path)) if path else None
@@ -1336,9 +1642,9 @@ class Context:
                     continue
                 for o in m.objs:
                     if o.tag and not m.disabled(o):
-                        txt = node_text(o)
+                        txt = pair_text(o)
                         for a, b in PAIRS:
-                            c[a] += a.lower() in txt
+                            c[a] += a.lower() in txt and b.lower() not in txt    # 'Unregister' contains 'Register'
                             c[b] += b.lower() in txt
             self._pairs = c
         return self._pairs
@@ -1381,9 +1687,9 @@ def loop_report(m, d, lp, ctx=None):
         node_eff = lambda o: ctx.node_effects(d, o)
     else:
         node_eff = lambda o: [(k, t, True) for k, t in direct_effects(o, d)]
-    effs = []
+    effs, notes = [], []
     for i, f in enumerate(lp.frames):
-        effs += diagram_effects(f, node_eff)
+        effs += diagram_effects(f, node_eff, notes)
     always_wait, some_wait = [], []
     for k, _, a, o in effs:
         if k == "wait":
@@ -1429,7 +1735,7 @@ def loop_report(m, d, lp, ctx=None):
             del some[k]
     nodes = [o for o in m.descendants(lp) if o.tag and not m.disabled(o)]
     return {"nodes": nodes, "timed": timed, "blocking": blocking, "sometimes": sometimes, "pace": pace,
-            "ms": ms, "rate": rate, "work": work, "some": some}
+            "ms": ms, "rate": rate, "work": work, "some": some, "pairs": notes}
 
 
 WORK_ORDER = ("DAQ", "instrument/network I/O", "file I/O", "dialog", "error dialog", "UI", "opens", "closes")
@@ -1446,8 +1752,10 @@ def checks(m, rec, ctx=None, d=None):
                           if s.cls not in LOOPS and len(s.frames) > 1)
 
     # loops: timing, per-iteration work, references and growing data
+    loop_pairs = set()
     for lp in [o for o in live if o.cls in ("WhileLoop", "ForLoop", "TimedLoop")]:
         rep = loop_report(m, d, lp, ctx)
+        loop_pairs.update(rep["pairs"])
         work = rep["work"]
         hdr = d.header(lp)
         name = f"{lp.tag} {kind(lp)}"
@@ -1510,7 +1818,8 @@ def checks(m, rec, ctx=None, d=None):
         some = [f"{k} ({_short(rep['some'][k], 2)})" for k in WORK_ORDER
                 if k in rep["some"] and k not in ("opens", "closes")]
         out.append(f"INFO  {name}: {rep['rate']}" + (f"; every iteration: {'; '.join(parts)}" if parts else "")
-                   + (f"; in some cases: {'; '.join(some)}" if some else "") + ".")
+                   + (f"; in some cases: {'; '.join(some)}" if some else "")
+                   + (f" ({'; '.join(rep['pairs'])})" if rep["pairs"] else "") + ".")
         # data that grows without limit
         for tun in [k for k in lp.kids if k.cls == "LoopTunnel" and k.indexmode in (1, 2)]:
             if any(t.source and m.side(t) == "out" for t in tun.terms):
@@ -1525,6 +1834,14 @@ def checks(m, rec, ctx=None, d=None):
                    for t in t2.wire.sinks for x in d.dst(t)):
                 out.append(f"WARN  {g.tag} {g.label} inside {name} feeds a shift register: the array/string "
                            "grows every iteration (memory and CPU grow without limit).")
+
+    # opposite-condition case pairs outside loops (inside loops they are in the loop's INFO)
+    if m.root is not None:
+        notes = []
+        diagram_effects(m.root, lambda o: [(k, t, True) for k, t in direct_effects(o, d)], notes)
+        for n in dict.fromkeys(notes):
+            if n not in loop_pairs:
+                out.append(f"INFO  {n}: counted as done on every run of this VI.")
 
     # event structures
     for ev in [o for o in live if o.cls == "EventStructure"]:
@@ -1560,11 +1877,19 @@ def checks(m, rec, ctx=None, d=None):
             missing = [frame_title(cs, i) for i in range(min(len(inner), len(cs.frames))) if i not in wired]
             if not missing or not wired:
                 continue
+            if error_case(cs) and all(cs.names[i].strip().lower().startswith("error") for i in range(len(cs.frames))
+                                      if i not in wired and i < len(cs.names)):
+                continue                                  # default data out of the Error case is the usual idiom
             nm = next((t.name for t in tun.terms if t.name), "")
             goes = sorted({x for t in outer_src for v in (t.wire.sinks if t.wire else [])
                            for x in d.dst(v, top=False)})
             what = f'output "{nm}"' if nm else "output"
             what += f" (to {', '.join(goes[:2])})" if goes else ""
+            if goes and all(g.endswith(" stop") for g in goes):     # one case stops the loop: the usual idiom
+                have = ", ".join(frame_title(cs, i) for i in wired[:4])
+                out.append(f"INFO  {cs.tag} {kind(cs)} {what} is set only in {have}; the other cases pass the "
+                           "default (False), so only that case stops the loop.")
+                continue
             if len(wired) < len(missing):
                 have = ", ".join(frame_title(cs, i) for i in wired[:4])
                 out.append(f"CHECK {cs.tag} {kind(cs)} {what} is wired only in {have}; the other "
@@ -1574,10 +1899,10 @@ def checks(m, rec, ctx=None, d=None):
                            f"{' ...' if len(missing) > 5 else ''}: those cases output the default value.")
 
     # open/close balance: this VI, then the whole exported hierarchy
-    names = [node_text(o) for o in live]
+    names = [pair_text(o) for o in live]
     totals = ctx.pair_totals() if ctx else None
     for a, b in PAIRS:
-        na = sum(a.lower() in n for n in names)
+        na = sum(a.lower() in n and b.lower() not in n for n in names)
         nb = sum(b.lower() in n for n in names)
         if na <= nb:
             continue
@@ -1658,6 +1983,1092 @@ def checks(m, rec, ctx=None, d=None):
     return out
 
 
+# ------------------------------------------------------- communication map
+# (text in the node name, kind, operation). Checked in order; the first hit wins.
+COMM_OPS = [("unregister for events", None, None),
+            ("obtain queue", "queue", "create"), ("lossy enqueue", "queue", "send"),
+            ("enqueue element", "queue", "send"), ("dequeue element", "queue", "receive"),
+            ("preview queue element", "queue", "peek"), ("flush queue", "queue", "flush"),
+            ("release queue", "queue", "release"),
+            ("obtain notifier", "notifier", "create"), ("send notification", "notifier", "send"),
+            ("wait on notification", "notifier", "receive"), ("release notifier", "notifier", "release"),
+            ("create notifier", "notifier", "create"), ("destroy notifier", "notifier", "release"),
+            ("create user event", "user event", "create"), ("generate user event", "user event", "send"),
+            ("destroy user event", "user event", "release"), ("register for events", "user event", "register")]
+MSG_PINS = {"queue": "element", "notifier": "notification", "user event": "event data"}
+MSG_FIELDS = ("message", "msg", "command", "cmd", "state", "name")
+PASS_THROUGH = ("trim whitespace", "to upper case", "to lower case", "variant to data", "index array",
+                "match pattern", "unbundle")
+STATIC_EVENTS = ("value change", "mouse", "key ", "key down", "key up", "panel close", "timeout",
+                 "application", "menu", "drag", "drop", "scroll", "resize")
+
+
+def comm_op(o):
+    """(kind, op) of a queue/notifier/user-event/channel/actor-message node, or None."""
+    txt = node_text(o)
+    for word, k, op in COMM_OPS:
+        if word in txt:
+            return (k, op) if k else None
+    path = o.subvi.lower()
+    base = ntpath.basename(path)
+    if "channel" in path and ("write" in base or "read" in base):
+        return "channel", "send" if "write" in base else "receive"
+    if re.match(r"^send .+ ?msg\.vi$", base):
+        return "actor message", "send"
+    return None
+
+
+def where_in(m, o):
+    """'#150 While Loop [#153 case "Init"]' or 'top level' for a node."""
+    chain = m.inside(o)
+    loops = [k for k, (s, _) in enumerate(chain) if s.cls in LOOPS]
+    if loops:
+        s = chain[loops[-1]][0]
+        base, rest = f"{s.tag} {kind(s)}", chain[loops[-1] + 1:]
+    else:
+        base, rest = "top level", chain
+    fr = [f"{s.tag} {frame_title(s, i)}" for s, i in rest if s.cls in CONDITIONAL and len(s.frames) > 1]
+    return base + (" [" + " > ".join(fr) + "]" if fr else "")
+
+
+def show_expr(e):
+    k = e[0]
+    if k == "or":
+        return " or ".join(show_expr(x) for x in e[1])
+    if k == "const":
+        v = str(e[1])
+        if v.startswith(("{", "[")):
+            return "(data)"
+        return v if v.startswith('"') else f'"{v}"'
+    if k == "param":
+        return f"(input {e[1]})"
+    if k == "param_out":
+        return f"(output {e[1]})"
+    if k == "label":
+        return e[1]
+    return f"(from {e[1]})" if len(e) > 1 and e[1] else "?"
+
+
+def _frame_messages(name):
+    """Case-selector values of one frame title: '"A", "B"' -> ['A', 'B'] (+ 'Default')."""
+    out = []
+    for part in re.findall(r'"[^"]*"|[^,]+', name or ""):
+        p = part.strip()
+        if p:
+            out.append(p[1:-1] if p.startswith('"') and p.endswith('"') else p)
+    return out
+
+
+class CommMap:
+    """Who talks to whom through queues, notifiers, user events, channels and actor messages.
+    Each VI gets a list of operations; an operation whose reference or message comes from a
+    VI input (or leaves through a VI output) is filled in at every call site, so references
+    and message names are followed across subVIs."""
+
+    def __init__(self, ctx):
+        self.ctx = ctx
+        self._ops, self._outs, self._busy = {}, {}, set()
+
+    # ----- tracing inside one VI
+    def _pin(self, node, name, source):
+        return next((t for t in node.terms if t.source == source and t.name == name), None)
+
+    def origin(self, key, m, node):
+        """Identity of a reference made by node (Obtain Queue, Create User Event, channel writer)."""
+        if node.subvi and comm_op(node) and comm_op(node)[0] == "channel":
+            return ("label", f"channel from {self.ctx.results[key].get('name', '')} {node.tag}")
+        for t in node.terms:
+            if t.source and ("ref" in t.dtype.lower() or t.name.endswith(" out")) and "error" not in t.name:
+                for stop in self.fwd(key, m, t):
+                    if stop[0] in ("label", "param_out"):
+                        return stop
+        name = self.qname(m, node)
+        if name:
+            return ("label", name)
+        return ("label", f"{self.ctx.results[key].get('name', '')} {node.tag} {node.label or node.cls}")
+
+    @staticmethod
+    def qname(m, node):
+        """Name wired to Obtain Queue / Obtain Notifier, or ''."""
+        name = const_into(m, node, "name")
+        return "" if name in (None, '""', "") else name.strip('"')
+
+    def back(self, key, m, t, msg=False, depth=0):
+        """Where the data at sink terminal t comes from: ('const', v), ('param', input name),
+        ('label', name), or ('?', text)."""
+        s = t.wire.src if t is not None and t.wire is not None else None
+        ep = m.endpoint(s) if s is not None else None
+        if ep is None or depth > 25:
+            return ("?", "")
+        if ep.cls == "ControlTerminal":
+            return ("param", s.name)
+        if ep.is_const:
+            if ep.cls == "ControlReferenceConstant":
+                return ("label", s.name)
+            return ("const", clean_value(ep.xml))
+        if ep.is_tunnel:
+            flat = ep.cls == "FlatSequenceInnerTunnel"
+            want = "out" if m.side(s) == "in" else "in"
+            for u in ep.terms:
+                if not u.source and u is not t and (flat or m.side(u) == want):
+                    r = self.back(key, m, u, msg, depth + 1)
+                    if r[0] != "?":
+                        return r
+            return ("?", "")
+        if ep.cls in ("Local", "Global"):
+            return ("label", s.name)
+        if ep.cls in ("NamedUnbundler", "Unbundler") and s.name:
+            return ("label", s.name)
+        op = comm_op(ep) if not self.ctx.key_of(ep.subvi) else None
+        if op and op[1] == "create":
+            return self.origin(key, m, ep)
+        sub = self.ctx.key_of(ep.subvi)
+        if sub:
+            r = self.outs(sub).get(s.name, ("label", s.name))
+            if r[0] == "param":
+                pin = self._pin(ep, r[1], False)
+                return self.back(key, m, pin, msg, depth + 1) if pin else ("label", r[1])
+            if r[0] == "param_out":
+                return self._first_label(key, m, self._pin(ep, r[1], True)) or ("label", s.name)
+            return r
+        if msg and ep.label.lower() == "select":         # one of two messages
+            alts = [self.back(key, m, u, msg, depth + 1) for u in ep.terms
+                    if not u.source and u.name.lower() in ("t", "f")]
+            if alts and all(a[0] != "?" for a in alts):
+                return ("or", alts)
+        if msg and ep.cls in ("NamedBundler", "Bundler"):
+            ins = [u for u in ep.terms if not u.source and u.wire and "error" not in u.name.lower()]
+            # 'Message' before 'Message Data': exact field names first, then names that contain one
+            ins.sort(key=lambda u: (u.name.lower() not in MSG_FIELDS,
+                                    not any(f in u.name.lower() for f in MSG_FIELDS) or "data" in u.name.lower()))
+            for u in ins:
+                r = self.back(key, m, u, msg, depth + 1)
+                if r[0] in ("const", "param"):
+                    return r
+        if s.name.endswith(" out"):                       # reference passed through a node
+            base = s.name[:-4].lower()
+            u = next((u for u in ep.terms if not u.source and u.name.lower().startswith(base)), None)
+            if u is not None:
+                return self.back(key, m, u, msg, depth + 1)
+        return ("?", self.ctx.describer(key).node(ep))
+
+    def fwd(self, key, m, s, through=False, depth=0, seen=None):
+        """Where the data from source terminal s goes: [('label', name), ('param_out', name),
+        ('selector', vi key, case structure), ('events', vi key, event structure)]."""
+        seen = set() if seen is None else seen
+        if s is None or s.wire is None or depth > 25 or id(s.wire) in seen:
+            return []
+        seen.add(id(s.wire))
+        out = []
+        for u in s.wire.sinks:
+            ep = m.endpoint(u)
+            if ep is None:
+                continue
+            if ep.cls == "ControlTerminal":
+                out.append(("param_out", u.name))
+            elif ep.cls in ("Local", "Global", "NamedBundler", "Bundler") and u.name:
+                out.append(("label", u.name))
+            elif ep.is_tunnel:
+                if ep.cls == "Tunnel" and ep.parent is not None and ep.parent.cls == "CaseStructure":
+                    out.append(("selector", key, ep.parent))
+                    continue
+                if ep.cls == "Tunnel" and ep.parent is not None and ep.parent.cls == "EventStructure":
+                    out.append(("events", key, ep.parent))
+                    continue
+                flat = ep.cls == "FlatSequenceInnerTunnel"
+                want = "in" if m.side(u) == "out" else "out"
+                for x in ep.terms:
+                    if x.source and (flat or m.side(x) == want or ep.cls.endswith("ShiftRegister")):
+                        out += self.fwd(key, m, x, through, depth + 1, seen)
+            elif through and any(w in node_text(ep) or w in ep.cls.lower() for w in PASS_THROUGH):
+                for x in ep.terms:
+                    if x.source and "error" not in x.name.lower():
+                        out += self.fwd(key, m, x, through, depth + 1, seen)
+        return out
+
+    def _first_label(self, key, m, s):
+        stops = self.fwd(key, m, s) if s is not None else []
+        return next((x for x in stops if x[0] in ("label", "param_out")), None)
+
+    def outs(self, key):
+        """What each VI output carries in terms of the VI's own inputs/labels (for references)."""
+        if key in self._outs:
+            return self._outs[key]
+        self._outs[key] = {}
+        m = self.ctx.model(key)
+        res = {}
+        if m is not None:
+            for o in m.objs:
+                if o.cls == "ControlTerminal":
+                    for t in o.terms:
+                        if not t.source and t.name and ("ref" in t.dtype.lower() or not t.dtype):
+                            r = self.back(key, m, t)
+                            if r[0] != "?":
+                                res[t.name] = r
+        self._outs[key] = res
+        return res
+
+    # ----- operations per VI
+    def ops(self, key):
+        """[op] for a VI and everything it calls. op: kind, op, chan, msgs, outs, vi, loop, at."""
+        if key in self._ops:
+            return self._ops[key]
+        if key in self._busy:
+            return []
+        self._busy.add(key)
+        m, d = self.ctx.model(key), self.ctx.describer(key)
+        name = self.ctx.results[key].get("name", "")
+        res = []
+        for o in (m.objs if m is not None else []):
+            if not o.tag or m.disabled(o) or o.is_structure:
+                continue
+            loc = where_in(m, o)
+            sub = self.ctx.key_of(o.subvi)
+            if sub:
+                for op in self.ops(sub):
+                    res.append(self._instance(key, m, o, op, name, loc))
+                continue
+            co = comm_op(o)
+            if co is None:
+                continue
+            k, op = co
+            r = {"kind": k, "op": op, "chan": ("?", ""), "msgs": [], "outs": [], "vi": name, "loop": loc,
+                 "at": f"{name} {loc}: {d.node(o)}", "qname": self.qname(m, o) if op == "create" else ""}
+            if op == "create" or k == "channel" and op == "send":
+                r["chan"] = self.origin(key, m, o)
+            else:
+                pin = next((t for t in o.terms if not t.source and t.dtype.lower().endswith("ref")), None) \
+                    or next((t for t in o.terms if not t.source and k.split()[0] in t.name.lower()), None) \
+                    or next((t for t in o.terms if not t.source and "channel" in t.name.lower()), None)
+                r["chan"] = self.back(key, m, pin) if pin is not None else ("?", "")
+            if k == "actor message":
+                r["chan"] = ("label", "actor enqueuer")
+                r["msgs"] = [("const", ntpath.basename(o.subvi)[:-3])]
+            if op == "send" and k in MSG_PINS:
+                pin = next((t for t in o.terms if not t.source and t.name.lower().startswith(MSG_PINS[k])), None)
+                if pin is not None:
+                    r["msgs"] = [self.back(key, m, pin, msg=True)]
+            if op in ("receive", "register", "peek"):
+                for t in o.terms:
+                    if t.source and "error" not in t.name.lower() and not t.dtype.lower().endswith("ref"):
+                        r["outs"] += self.fwd(key, m, t, through=True)
+                    elif op == "register" and t.source and "error" not in t.name.lower():
+                        r["outs"] += self.fwd(key, m, t, through=True)
+            res.append(r)
+        self._busy.discard(key)
+        self._ops[key] = res
+        return res
+
+    def _instance(self, key, m, node, op, name, loc):
+        """A subVI's operation seen from one call site: inputs/outputs replaced by the caller's wiring."""
+        r = dict(op)
+        r["chan"] = self._resolve(key, m, node, op["chan"])
+        r["msgs"] = [self._resolve(key, m, node, e, msg=True) for e in op["msgs"]]
+        outs = []
+        for st in op["outs"]:
+            if st[0] == "param_out":
+                pin = self._pin(node, st[1], True)
+                outs += self.fwd(key, m, pin, through=True) if pin else []
+            else:
+                outs.append(st)
+        r["outs"] = outs
+        r["vi"], r["loop"] = name, loc
+        sub_at = re.sub(r" top level(?=[ :])", "", op["at"]).replace(".vi:", ".vi", 1)
+        r["at"] = f"{name} {loc} > {sub_at}"
+        return r
+
+    def _resolve(self, key, m, node, e, msg=False):
+        if e[0] == "or":
+            return ("or", [self._resolve(key, m, node, x, msg) for x in e[1]])
+        if e[0] == "param":
+            pin = self._pin(node, e[1], False)
+            if pin is None or pin.wire is None:
+                return e if not msg else ("?", f"(unwired {e[1]})")      # stays the caller's input
+            return self.back(key, m, pin, msg)
+        if e[0] == "param_out":
+            return self._first_label(key, m, self._pin(node, e[1], True)) or ("label", e[1])
+        return e
+
+    # ----- the whole map
+    def tops(self):
+        called = set()
+        for key in self.ctx.results:
+            m = self.ctx.model(key)
+            for o in (m.objs if m is not None else []):
+                k = self.ctx.key_of(o.subvi)
+                if k and k != key:
+                    called.add(k)
+        roots = [self.ctx.key_of(r) for r in self.ctx.roots]
+        # a VI another exported VI calls is reached through that caller (a folder export lists every VI as a root)
+        keys = [k for k in roots if k and k not in called] + [k for k in self.ctx.results if k not in called]
+        return list(dict.fromkeys(keys)) or [k for k in roots if k]
+
+    def build(self):
+        """[channel dict] sorted by kind and name."""
+        chans, ops = {}, [op for top in self.tops() for op in self.ops(top)]
+        alias, first = {}, {}                  # queues obtained by the same name are one queue
+        for op in ops:
+            if op["op"] == "create" and op.get("qname"):
+                nm = show_expr(op["chan"])
+                first.setdefault((op["kind"], op["qname"]), nm)
+                if first[(op["kind"], op["qname"])] != nm:
+                    alias[(op["kind"], nm)] = first[(op["kind"], op["qname"])]
+        names = {}
+        for op in ops:
+            if op["op"] == "create" and op.get("qname"):
+                nm = show_expr(op["chan"])
+                names.setdefault((op["kind"], alias.get((op["kind"], nm), nm)), set()).add(op["qname"])
+        seen = set()
+        for op in ops:
+                nm = show_expr(op["chan"])
+                nm = alias.get((op["kind"], nm), nm)
+                sig = (op["kind"], nm, op["op"], op["vi"], op["loop"], tuple(map(show_expr, op["msgs"])),
+                       " > ".join(re.sub(r" \[.*|:.*", "", x) for x in op["at"].split(" > ")[1:]),
+                       op["at"].split(" > ")[0])
+                if sig in seen:
+                    continue                   # same call reached through two paths inside a wrapper VI
+                seen.add(sig)
+                c = chans.setdefault((op["kind"], nm), {"kind": op["kind"], "name": nm,
+                                                        "queue_name": sorted(names.get((op["kind"], nm), [])),
+                                                        "created": [],
+                                                        "senders": [], "receivers": [], "released": [],
+                                                        "handlers": [], "checks": []})
+                if op["op"] == "create":
+                    c["created"].append(op["at"])
+                elif op["op"] == "release":
+                    c["released"].append(op["at"])
+                elif op["op"] == "send":
+                    c["senders"].append({"at": op["at"], "vi": op["vi"], "loop": op["loop"],
+                                         "messages": [show_expr(x) for x in op["msgs"]]})
+                else:
+                    sts = [st for st in op["outs"] if st[0] in ("selector", "events")]
+                    sts = [st for st in sts if not any(o2 is not st[2] and o2 in self._parents(st)
+                                                       for _, _, o2 in sts)]
+                    hs = [self._handler(st) for st in dict.fromkeys(sts)]
+                    c["receivers"].append({"at": op["at"], "vi": op["vi"], "loop": op["loop"], "op": op["op"],
+                                           "handled_by": [h["structure"] for h in hs if h]})
+                    for h in hs:
+                        if h and h["structure"] not in [x["structure"] for x in c["handlers"]]:
+                            c["handlers"].append(h)
+        out = sorted(chans.values(), key=lambda c: (c["kind"], c["name"].lower()))
+        # releases whose reference could not be traced (e.g. destroyed in a loop over an array of them)
+        untraced = {c["kind"] for c in out if c["released"] and c["name"].startswith(("?", "(from"))}
+        for c in out:
+            for k in ("created", "released"):
+                c[k] = list(dict.fromkeys(c[k]))
+            self._check(c, c["kind"] in untraced)
+        return out
+
+    def _parents(self, st):
+        """Structures around a handler structure (to keep only the outermost one)."""
+        return [s for s, _ in self.ctx.model(st[1]).inside(st[2])]
+
+    def _handler(self, st):
+        _, key, s = st
+        m, d = self.ctx.model(key), self.ctx.describer(key)
+        name = self.ctx.results[key].get("name", "")
+        cases = []
+        for i, f in enumerate(s.frames):
+            title = frame_title(s, i)
+            if s.cls == "EventStructure":
+                low = title.lower()
+                if any(w in low for w in STATIC_EVENTS) and "user event" not in low:
+                    continue
+            cases.append({"case": title, "messages": _frame_messages(s.names[i] if i < len(s.names) else ""),
+                          "does": self.case_summary(key, m, d, f)})
+        return {"structure": f"{name} {s.tag} {kind(s)} in {where_in(m, s)}", "vi": name, "cases": cases}
+
+    def case_summary(self, key, m, d, frame):
+        """One line on what a case does: its main nodes, then the kinds of work they do."""
+        nodes = [o for o in m.descendants(frame) if o.tag and not o.is_structure and not m.disabled(o)]
+        if not nodes:
+            return "nothing (empty case)"
+        rank = lambda o: (0 if o.subvi else 1 if o.cls in ("Property", "Invoke") else 2)
+        main = [d.node(o, tag=False) for o in sorted(nodes, key=lambda o: (rank(o), o.idx))]
+        main = [x for x in dict.fromkeys(main) if x.lower() not in ("merge errors", "unbundle by name",
+                                                                         "bundle by name")]
+        effs = diagram_effects(frame, lambda o: self.ctx.node_effects(d, o))
+        kinds = [k for k in WORK_ORDER if any(e[0] == k for e in effs) and k not in ("opens", "closes")]
+        txt = _short(main, 4) if main else f"{len(nodes)} node(s)"
+        return txt + (f"  [{', '.join(kinds)}]" if kinds else "")
+
+    @staticmethod
+    def _check(c, maybe_released=False):
+        if c["name"].startswith(("?", "(from", "(input", "(output")):
+            return                                        # reference not traced: nothing to judge
+        sent = [x for s in c["senders"] for m_ in s["messages"] for x in m_.split(" or ")]
+        consts = {x.strip('"') for x in sent if x.startswith('"')}
+        handled, has_default = set(), False
+        for h in c["handlers"]:
+            for cs in h["cases"]:
+                for v in cs["messages"]:
+                    if v.lower() == "default":
+                        has_default = True
+                    handled.add(v)
+        if c["senders"] and not c["receivers"] and c["kind"] != "actor message":
+            c["checks"].append(f"CHECK {c['kind']} {c['name']}: sent to but nothing in the exported VIs "
+                               "receives from it.")
+        if c["receivers"] and not c["senders"] and c["kind"] in ("queue", "notifier"):
+            c["checks"].append(f"CHECK {c['kind']} {c['name']}: received from but nothing in the exported VIs "
+                               "sends to it (unless a caller outside this export does): a wait on it never ends.")
+        elif c["receivers"] and not c["senders"] and c["kind"] == "user event":
+            c["checks"].append(f"INFO  user event {c['name']}: registered for, but nothing in the exported VIs "
+                               "generates it (it may be fired from elsewhere, or be unused).")
+        if c["created"] and not c["released"] and not maybe_released and \
+                c["kind"] in ("queue", "notifier", "user event"):
+            c["checks"].append(f"CHECK {c['kind']} {c['name']}: created but never released/destroyed in the "
+                               "exported VIs (a leak if it is created more than once).")
+        if c["handlers"] and consts and c["kind"] in ("queue", "notifier"):  # user event data selects no case
+            low = {h.lower() for h in handled}
+            miss = sorted(v for v in consts if v not in handled and v.lower() not in low)
+            if miss and not has_default:
+                c["checks"].append(f"WARN  {c['kind']} {c['name']}: message(s) {', '.join(miss[:6])} are sent but "
+                                   "no case handles them and there is no Default case.")
+            elif miss:
+                c["checks"].append(f"CHECK {c['kind']} {c['name']}: message(s) {', '.join(miss[:6])} are sent but "
+                                   "only the Default case handles them.")
+            never = sorted(v for v in handled if v.lower() != "default" and v not in consts
+                           and v.lower() not in {x.lower() for x in consts})
+            if never:
+                c["checks"].append(f"INFO  {c['kind']} {c['name']}: case(s) {', '.join(never[:8])}"
+                                   f"{' ...' if len(never) > 8 else ''} are never sent as a constant "
+                                   "(they may be sent by name built at run time, or be unused).")
+
+
+def comm_lines(chans):
+    """Overview text for the communication map."""
+    out = ["", "COMMUNICATION  (queues, notifiers, user events, channels and messages between loops)"]
+    if not chans:
+        return out + ["  none found"]
+    for c in chans:
+        named = f"  (obtained by name {', '.join(c['queue_name'])})" if c.get("queue_name") else ""
+        out.append(f"  {c['kind']} {c['name']}{named}")
+        loops_s = list(dict.fromkeys(f"{s['vi']} {s['loop'].split(' [')[0]}" for s in c["senders"]))
+        loops_r = list(dict.fromkeys(f"{r['vi']} {r['loop'].split(' [')[0]}" for r in c["receivers"]))
+        if loops_s or loops_r:
+            out.append(f"    loops: {_short(loops_s, 4) or '?'}  ->  {_short(loops_r, 4) or '?'}")
+        for x in c["created"]:
+            out.append(f"    created: {x}")
+        for s in c["senders"]:
+            msg = ", ".join(s["messages"])
+            out.append(f"    sends{(' ' + msg) if msg else ''}: {s['at']}")
+        for r in c["receivers"]:
+            to = f"  -> {', '.join(r['handled_by'])}" if r["handled_by"] else ""
+            verb = {"flush": "flushes", "peek": "peeks", "register": "registers"}.get(r["op"], r["op"] + "s")
+            out.append(f"    {verb}: {r['at']}{to}")
+        for h in c["handlers"]:
+            out.append(f"    handled in {h['structure']}:")
+            for cs in h["cases"]:
+                out.append(f"      [{cs['case']}] {cs['does']}")
+        for x in c["released"]:
+            out.append(f"    released: {x}")
+        out += ["    " + x for x in c["checks"]]
+    return out
+
+
+# ------------------------------------------------------------------ gRPC
+_PROTO_TOKEN = re.compile(r'"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'|[A-Za-z_][\w.]*|-?\d[\w.+-]*|\S')
+PROTO_SCALARS = {"double", "float", "int32", "int64", "uint32", "uint64", "sint32", "sint64", "fixed32",
+                 "fixed64", "sfixed32", "sfixed64", "bool", "string", "bytes"}
+
+
+def parse_proto(text, fname=""):
+    """A .proto file -> {file, syntax, package, imports, messages, enums, services}. No protoc needed.
+    messages: {name: [field]}, field = {name, type, num, label, oneof}; nested names use dots.
+    enums: {name: [value names]}. services: [{name, rpcs: [{name, request, response,
+    client_stream, server_stream}]}]."""
+    text = re.sub(r"/\*.*?\*/", " ", text or "", flags=re.S)
+    text = re.sub(r"//[^\n]*", " ", text)
+    toks = _PROTO_TOKEN.findall(text)
+    res = {"file": fname, "syntax": "", "package": "", "imports": [], "messages": {}, "enums": {},
+           "services": []}
+    pos = [0]
+
+    def peek(k=0):
+        i = pos[0] + k
+        return toks[i] if i < len(toks) else ""
+
+    def take():
+        t = peek()
+        pos[0] += 1
+        return t
+
+    def skip_statement():
+        """Up to and including the next ';' at this level, or a whole {...} block."""
+        depth = 0
+        while pos[0] < len(toks):
+            t = take()
+            if t == "{":
+                depth += 1
+            elif t == "}":
+                depth -= 1
+                if depth <= 0:
+                    return
+            elif t == ";" and depth == 0:
+                return
+
+    def skip_brackets():
+        if peek() == "[":
+            depth = 0
+            while pos[0] < len(toks):
+                t = take()
+                depth += t == "["
+                depth -= t == "]"
+                if depth == 0:
+                    return
+
+    def enum_body(name):
+        vals = []
+        take()                                            # {
+        while pos[0] < len(toks) and peek() != "}":
+            t = peek()
+            if t in ("option", "reserved"):
+                skip_statement()
+            elif t == ";":
+                take()
+            elif peek(1) == "=":
+                vals.append(take())
+                take()
+                take()                                    # = number
+                skip_brackets()
+                if peek() == ";":
+                    take()
+            else:
+                skip_statement()
+        take()                                            # }
+        res["enums"][name] = vals
+
+    def field(fields, oneof=""):
+        label = ""
+        if peek() in ("repeated", "optional", "required"):
+            label = take()
+        if peek() == "map" and peek(1) == "<":
+            take(), take()
+            k = take()
+            take()                                        # ,
+            v = take()
+            take()                                        # >
+            typ = f"map<{k}, {v}>"
+        else:
+            typ = take()
+        name = take()
+        num = ""
+        if peek() == "=":
+            take()
+            num = take()
+        skip_brackets()
+        if peek() == ";":
+            take()
+        fields.append({"name": name, "type": typ, "num": _int(num, None), "label": label, "oneof": oneof})
+
+    def message_body(name):
+        fields = []
+        res["messages"][name] = fields
+        take()                                            # {
+        while pos[0] < len(toks) and peek() != "}":
+            t = peek()
+            if t == "message":
+                take()
+                sub = take()
+                message_body(f"{name}.{sub}")
+            elif t == "enum":
+                take()
+                sub = take()
+                enum_body(f"{name}.{sub}")
+            elif t == "oneof":
+                take()
+                group = take()
+                take()                                    # {
+                while pos[0] < len(toks) and peek() != "}":
+                    if peek() in ("option",):
+                        skip_statement()
+                    elif peek() == ";":
+                        take()
+                    else:
+                        field(fields, group)
+                take()
+            elif t in ("option", "reserved", "extensions", "extend"):
+                skip_statement()
+            elif t == ";":
+                take()
+            else:
+                field(fields)
+        take()                                            # }
+
+    def rpc_type():
+        take()                                            # (
+        stream = peek() == "stream"
+        if stream:
+            take()
+        typ = take()
+        take()                                            # )
+        return typ, stream
+
+    def service_body(name):
+        svc = {"name": name, "rpcs": []}
+        res["services"].append(svc)
+        take()                                            # {
+        while pos[0] < len(toks) and peek() != "}":
+            t = peek()
+            if t == "rpc":
+                take()
+                rpc = {"name": take()}
+                rpc["request"], rpc["client_stream"] = rpc_type()
+                if peek() == "returns":
+                    take()
+                rpc["response"], rpc["server_stream"] = rpc_type()
+                if peek() == "{":
+                    skip_statement()
+                elif peek() == ";":
+                    take()
+                svc["rpcs"].append(rpc)
+            elif t == ";":
+                take()
+            else:
+                skip_statement()
+        take()
+
+    while pos[0] < len(toks):
+        t = peek()
+        if t == "syntax" or t == "edition":
+            take(), take()
+            res["syntax"] = take().strip("\"'")
+            if peek() == ";":
+                take()
+        elif t == "package":
+            take()
+            res["package"] = take()
+            if peek() == ";":
+                take()
+        elif t == "import":
+            take()
+            if peek() in ("public", "weak"):
+                take()
+            res["imports"].append(take().strip("\"'"))
+            if peek() == ";":
+                take()
+        elif t == "message":
+            take()
+            message_body(take())
+        elif t == "enum":
+            take()
+            enum_body(take())
+        elif t == "service":
+            take()
+            service_body(take())
+        elif t == ";":
+            take()
+        else:
+            skip_statement()
+    return res
+
+
+def find_protos(target, roots=()):
+    """.proto files: the given file/folder, else near the top-level VIs (their folder and
+    subfolders, then the parent folder)."""
+    if target:
+        if os.path.isfile(target):
+            return [target]
+        out = []
+        for root, _, files in os.walk(target):
+            out += [os.path.join(root, f) for f in sorted(files) if f.lower().endswith(".proto")]
+        return out
+    out = []
+    for r in roots:
+        d = r if os.path.isdir(r) else os.path.dirname(r)
+        if not d:
+            continue
+        for root, dirs, files in os.walk(d):
+            if root[len(d):].count(os.sep) >= 4:
+                dirs[:] = []
+            out += [os.path.join(root, f) for f in sorted(files) if f.lower().endswith(".proto")]
+            if len(out) > 50:
+                break
+        parent = os.path.dirname(d)
+        try:
+            out += [os.path.join(parent, f) for f in sorted(os.listdir(parent)) if f.lower().endswith(".proto")]
+        except OSError:
+            pass
+    return list(dict.fromkeys(os.path.normpath(p) for p in out))[:50]
+
+
+def load_protos(paths):
+    out = []
+    for p in paths:
+        try:
+            with open(p, encoding="utf-8", errors="replace") as f:
+                out.append(parse_proto(f.read(), p))
+        except OSError as e:
+            out.append({"file": p, "error": str(e), "package": "", "imports": [], "messages": {},
+                        "enums": {}, "services": []})
+    return out
+
+
+# grpc-labview (github.com/ni/grpc-labview) names, lower case, matched against subVI file names.
+GRPC_SERVER_API = ("create server", "start server", "stop server", "create and register server event",
+                   "create and register generic method server event", "register message metadata",
+                   "set call status", "run server", "start sync", "start async", "monitor for stop")
+GRPC_CLIENT_API = ("create client", "close client", "client unary call", "client begin server streaming call",
+                   "client read from stream", "client complete streaming call",
+                   "client begin client streaming call", "client write to stream", "client writes complete",
+                   "client complete client streaming call", "client begin bidirectional streaming call",
+                   "client cancel call")
+GRPC_GENERATED = re.compile(r"^(rpc method |get |set |bind rpc )(.+?)( request| response)?\.vim?$", re.I)
+
+
+def _norm(name):
+    """'demo_Cryo_SetValve', 'demo.Cryo SetValve' -> 'demo cryo setvalve'."""
+    return " ".join(re.sub(r"[_.]", " ", name or "").lower().split())
+
+
+def _rpc_keys(pkg, svc, rpc):
+    """Name forms a generated VI may use for one RPC, longest first. grpc-labview 1.7 writes
+    '<Service> <rpc>' (e.g. 'RPC Method Cryo SetValve.vi'); older templates used
+    '<pkg>_<service>_<rpc>'. Compared after _norm."""
+    return [_norm(k) for k in (f"{pkg} {svc} {rpc}" if pkg else "", f"{svc} {rpc}", rpc) if k]
+
+
+def _rpc_match(name, keys):
+    n = _norm(name)
+    return any(n == k or n.endswith(" " + k) for k in keys)
+
+
+class GrpcMap:
+    """RPCs from the .proto files, matched to the grpc-labview VIs and event cases that serve or call them."""
+
+    def __init__(self, ctx):
+        self.ctx = ctx
+        self.comm = CommMap(ctx)
+        self._checked = set()
+
+    def _calls(self):
+        """[(vi key, node, lower-case file name)] of every subVI call in the export."""
+        out = []
+        for key in self.ctx.results:
+            m = self.ctx.model(key)
+            for o in (m.objs if m is not None else []):
+                if o.tag and o.subvi and not m.disabled(o):
+                    out.append((key, o, sub_name(o).lower()))
+        return out
+
+    def _at(self, key, node):
+        m, d = self.ctx.model(key), self.ctx.describer(key)
+        return f"{self.ctx.results[key].get('name', '')} {where_in(m, node)}: {d.node(node)}"
+
+    def _does(self, key, node):
+        """What the frame around a node does (the case or event case that holds it, else the VI)."""
+        m, d = self.ctx.model(key), self.ctx.describer(key)
+        chain = [(s, i) for s, i in m.inside(node) if s.cls in CONDITIONAL]
+        if chain:
+            s, i = chain[-1]
+            return f"{s.tag} {frame_title(s, i)}: " + self.comm.case_summary(key, m, d, s.frames[i])
+        return "whole VI: " + self.comm.case_summary(key, m, d, m.root) if m.root is not None else ""
+
+    def _stub_state(self, key, frame):
+        """'empty' (the generated event case was never filled in), 'noresp' (no Set ... Response) or 'ok'."""
+        m = self.ctx.model(key)
+        nodes = [o for o in m.descendants(frame) if o.tag and not m.disabled(o)
+                 and "event data node" not in node_text(o)]
+        if not nodes:
+            return "empty"
+        return "ok" if any("response" in node_text(o) for o in nodes) else "noresp"
+
+    @staticmethod
+    def _stub_checks(states, kind_, out):
+        """states: [(label, state)] of every event case that handles one RPC. A project has both a
+        synchronous (Start Sync.vi) and an asynchronous (RPC Method VI) handler per RPC and runs only
+        one, so an empty case is reported only when no handler for that RPC was filled in."""
+        if not states:
+            return
+        if all(st == "empty" for _, st in states):
+            more = f" (and {len(states) - 1} more)" if len(states) > 1 else ""
+            out.append(f"CHECK gRPC handler {states[0][0]}{more} is empty (the generated template was never filled "
+                       "in): the call never completes and the client times out.")
+        elif not any(st == "ok" for _, st in states):
+            what = "sends no stream message" if "server" in kind_ or "bidirectional" in kind_ else \
+                "never calls Set ... Response"
+            for label, st in states:
+                if st == "noresp":
+                    out.append(f"CHECK gRPC handler {label} {what}: the call never completes and the client "
+                               "times out.")
+
+    def _handler_checks(self, key, frame_or_vi, label, streaming, out):
+        """Blocking work, long waits and (for streams) a missing stop/cancel path in one handler."""
+        if (key, frame_or_vi.uid) in self._checked:
+            return                                        # same frame reached as event case and Get Request
+        self._checked.add((key, frame_or_vi.uid))
+        m, d = self.ctx.model(key), self.ctx.describer(key)
+        nodes = [o for o in m.descendants(frame_or_vi) if o.tag and not m.disabled(o)]
+        effs = diagram_effects(frame_or_vi, lambda o: self.ctx.node_effects(d, o))
+        dialogs = [t for k, t, _, _ in effs if k in ("dialog", "error dialog")]
+        if dialogs:
+            out.append(f"WARN  gRPC handler {label} opens a dialog ({_short(dialogs, 2)}): the client waits "
+                       "until someone clicks.")
+        for w in nodes:
+            txt = node_text(w)
+            if "wait (ms)" in txt or "wait until next ms" in txt:
+                v, _ = _ms(m, d, w)
+                if v is not None and v >= 500:
+                    out.append(f"CHECK gRPC handler {label} waits {v} ms ({w.tag}): the reply is delayed and "
+                               "the client may time out.")
+            elif ("dequeue element" in txt or "wait on notification" in txt) and not wired_input(w, "timeout"):
+                out.append(f"CHECK gRPC handler {label} waits with no timeout ({w.tag} {w.label}): a missing "
+                           "message hangs the call.")
+        slow = sorted({k for k, _, _, _ in effs if k in ("DAQ", "instrument/network I/O", "file I/O")})
+        if slow:
+            out.append(f"INFO  gRPC handler {label} does {', '.join(slow)} before replying: keep it short or "
+                       "hand the work to another loop.")
+        if streaming and any(o.cls in LOOPS for o in nodes):
+            if not any(w in node_text(o) for o in nodes for w in ("cancel", "stop", "complete", "abort")):
+                out.append(f"CHECK gRPC streaming handler {label} loops with no cancel/stop/complete check: a "
+                           "client that goes away leaves the stream running.")
+
+    def build(self):
+        protos = self.ctx.proto or []
+        rpcs = []
+        for pf in protos:
+            for svc in pf.get("services", []):
+                for r in svc["rpcs"]:
+                    rpcs.append((pf, svc, r))
+        calls = self._calls()
+        server = {"create": [], "start": [], "stop": [], "api": []}
+        clients, generated, checks = [], [], []
+        for key, o, base in calls:
+            stem = base.rsplit(".", 1)[0]
+            if stem in ("create server",):
+                server["create"].append(self._at(key, o))
+            elif stem in ("start server", "start sync", "start async", "run server") or \
+                    re.match(r"^run .+_server$", stem):
+                server["start"].append(self._at(key, o))
+            elif stem in ("stop server",):
+                server["stop"].append(self._at(key, o))
+            elif stem in GRPC_SERVER_API:
+                server["api"].append(self._at(key, o))
+            elif stem in GRPC_CLIENT_API:
+                m = self.ctx.model(key)
+                meth = next((v for t in o.terms if not t.source and t.wire and t.wire.src
+                             for v in [const_into(m, o, t.name.lower())] if v and v.startswith('"') and "/" in v), "")
+                clients.append({"call": stem, "at": self._at(key, o), "key": key, "node": o, "method": meth.strip('"')})
+            else:
+                g = GRPC_GENERATED.match(sub_name(o))
+                if g and (g.group(1).lower() in ("rpc method ", "bind rpc ") or g.group(3)):
+                    generated.append({"what": g.group(1).strip().lower() + (g.group(3) or "").lower(),
+                                      "rpc_name": g.group(2), "key": key, "node": o, "at": self._at(key, o)})
+        # exported generated VIs themselves (an 'RPC Method X.vi' is a handler even when nothing calls it)
+        for key, rec in self.ctx.results.items():
+            g = GRPC_GENERATED.match(rec.get("name", ""))
+            if g and g.group(1).lower() == "rpc method ":
+                generated.append({"what": "rpc method vi", "rpc_name": g.group(2), "key": key, "node": None,
+                                  "at": rec.get("name", "")})
+        services = []
+        used = set()
+        for pf, svc, r in rpcs:
+            keys = _rpc_keys(pf.get("package", ""), svc["name"], r["name"])
+            entry = {"service": (pf.get("package") + "." if pf.get("package") else "") + svc["name"],
+                     "rpc": r["name"], "request": r["request"], "response": r["response"],
+                     "kind": ("bidirectional streaming" if r["client_stream"] and r["server_stream"] else
+                              "client streaming" if r["client_stream"] else
+                              "server streaming" if r["server_stream"] else "unary"),
+                     "request_fields": self._fields(protos, pf, r["request"]),
+                     "response_fields": self._fields(protos, pf, r["response"]),
+                     "handlers": [], "callers": [], "registered": []}
+            method_vis = []
+            streaming = r["client_stream"] or r["server_stream"]
+            for i, g in enumerate(generated):
+                if _rpc_match(g["rpc_name"], keys):
+                    used.add(i)
+                    if g["node"] is None:
+                        method_vis.append(g)                  # used only when no event case is found in it
+                    elif g["what"] in ("bind rpc", "rpc method"):
+                        entry["registered"].append(g["at"])   # plumbing: binds the event / starts the method VI
+                    else:
+                        m = self.ctx.model(g["key"])
+                        chain = [(s, i2) for s, i2 in m.inside(g["node"]) if s.cls in CONDITIONAL]
+                        frame = chain[-1][0].frames[chain[-1][1]] if chain else m.root
+                        entry["handlers"].append({"at": g["at"], "via": g["what"], "does": self._does(g["key"], g["node"]),
+                                                  "_frame": (g["key"], frame.uid)})
+                        if g["what"].startswith("get"):
+                            self._handler_checks(g["key"], frame, f"{g['at']} ({r['name']})", streaming, checks)
+            # event cases named after the RPC: in 'RPC Method X.vi' (async) or Start Sync.vi (sync)
+            states = []
+            for key in self.ctx.results:
+                m = self.ctx.model(key)
+                for s in (m.objs if m is not None else []):
+                    if s.cls != "EventStructure" or not s.tag:
+                        continue
+                    for i, nm in enumerate(s.names):
+                        low = nm.lower()
+                        if re.search(r"(^|[^a-z0-9])" + re.escape(r["name"].lower()) + r"([^a-z0-9]|$)", low) \
+                                and "value change" not in low and "internal" not in low:
+                            at = f"{self.ctx.results[key].get('name', '')} {s.tag} event {nm}"
+                            entry["handlers"].append({"at": at, "via": "event case",
+                                                      "does": self.comm.case_summary(key, m, self.ctx.describer(key),
+                                                                                     s.frames[i]),
+                                                      "_frame": (key, s.frames[i].uid)})
+                            self._handler_checks(key, s.frames[i], at, streaming, checks)
+                            states.append((at, self._stub_state(key, s.frames[i])))
+            self._stub_checks(states, entry["kind"], checks)
+            for c in clients:
+                meth = c["method"].lower().rstrip("/")
+                if meth and (meth == r["name"].lower() or meth.endswith("/" + r["name"].lower())):
+                    entry["callers"].append({"at": c["at"], "call": c["call"]})
+            # generated client VIs (grpc-labview 1.7): '<Svc> <rpc>.vi' (unary), 'Begin <Svc> <rpc>.vi',
+            # '<Svc> <rpc> Read.vi' / 'Write.vi', 'End <Svc> <rpc>.vi'
+            svc_rpc = _norm(f"{svc['name']} {r['name']}")
+            for key, o, base in calls:
+                stem = _norm(base.rsplit(".", 1)[0])
+                for pre, post, what in (("", "", "unary call"), ("begin ", "", "begin stream"),
+                                        ("end ", "", "end stream"), ("", " read", "read stream"),
+                                        ("", " write", "write stream")):
+                    if stem == pre + svc_rpc + post:
+                        entry["callers"].append({"at": self._at(key, o), "call": what})
+                        clients.append({"call": what, "at": self._at(key, o), "key": key, "node": o, "method": ""})
+            for g in method_vis:                          # an 'RPC Method X.vi' without a matching event case
+                if not any(h["at"].startswith(g["at"] + " ") for h in entry["handlers"]):
+                    m = self.ctx.model(g["key"])
+                    if m is not None and m.root is not None:
+                        does = "whole VI: " + self.comm.case_summary(g["key"], m, self.ctx.describer(g["key"]), m.root)
+                        entry["handlers"].append({"at": g["at"], "via": g["what"], "does": does})
+                        self._handler_checks(g["key"], m.root, f"{g['at']} ({r['name']})", streaming, checks)
+            kept = {}                                     # one entry per frame; the event case wins
+            for h in entry["handlers"]:
+                f = h.pop("_frame", None) or (h["at"], h["does"])
+                if f not in kept or h["via"] == "event case":
+                    kept[f] = h
+            entry["handlers"] = list(kept.values())
+            services.append(entry)
+        has_server = bool(server["create"] or server["start"] or generated)
+        if rpcs and has_server:
+            for e in services:
+                if not e["handlers"]:
+                    checks.append(f"CHECK rpc {e['service']}/{e['rpc']} is in the .proto but no VI or event case "
+                                  "in the export handles it.")
+        if rpcs and not has_server and not clients:
+            checks.append(f"INFO  the .proto files define {len(rpcs)} RPC(s) but no grpc-labview server or client "
+                          "VIs were found in the export (they may sit in vi.lib/user.lib; untick 'Skip vi.lib' "
+                          "or export the server project).")
+        if rpcs:
+            for i, g in enumerate(generated):
+                if i not in used:
+                    checks.append(f"CHECK {g['at']}: generated gRPC VI for '{g['rpc_name']}' matches no RPC in "
+                                  "the .proto files (renamed or removed RPC?).")
+        if (server["create"] or server["start"]) and not server["stop"]:
+            checks.append("CHECK a gRPC server is created/started but Stop Server is never called in the export: "
+                          "the port stays open after the app stops.")
+        # streams begun somewhere but never completed, cancelled or ended anywhere in the export
+        if not any("cancel" in c["call"] or "complete" in c["call"] or c["call"] == "end stream" for c in clients):
+            for key in dict.fromkeys(c["key"] for c in clients if "begin" in c["call"]):
+                checks.append(f"CHECK {self.ctx.results[key].get('name', '')} begins a streaming gRPC call but "
+                              "never completes or cancels it.")
+        return {"proto_files": [{k: v for k, v in pf.items()} for pf in protos],
+                "server": server, "services": services,
+                "clients": [{"call": c["call"], "at": c["at"], "method": c["method"]} for c in clients],
+                "generated_vis": [{"what": g["what"], "rpc_name": g["rpc_name"], "at": g["at"]} for g in generated],
+                "checks": list(dict.fromkeys(checks))}
+
+    @staticmethod
+    def _fields(protos, pf, typ):
+        """Fields of a message type, searched in the file's package first, then everywhere."""
+        name = typ.lstrip(".")
+        pkg = pf.get("package", "")
+        if pkg and name.startswith(pkg + "."):
+            name = name[len(pkg) + 1:]
+        for p in [pf] + [x for x in protos if x is not pf]:
+            msgs = p.get("messages", {})
+            for cand in (name, name.split(".")[-1]):
+                if cand in msgs:
+                    return [f"{f['label'] + ' ' if f['label'] else ''}{f['type']} {f['name']}"
+                            + (f" (oneof {f['oneof']})" if f["oneof"] else "") for f in msgs[cand]]
+        if name in ("google.protobuf.Empty", "Empty"):
+            return []
+        return [f"({typ}: definition not found)"]
+
+
+def grpc_lines(g):
+    out = ["", "gRPC  (.proto services, and the grpc-labview VIs that serve or call them)"]
+    if not g["proto_files"] and not g["services"] and not g["clients"] and not g["generated_vis"] \
+            and not any(g["server"].values()):
+        return out + ["  none found (no .proto file and no grpc-labview VIs)"]
+    for pf in g["proto_files"]:
+        if pf.get("error"):
+            out.append(f"  .proto {pf['file']}: {pf['error']}")
+            continue
+        n = sum(len(s["rpcs"]) for s in pf["services"])
+        out.append(f"  .proto {pf['file']}" + (f" (package {pf['package']})" if pf["package"] else "")
+                   + f": {len(pf['services'])} service(s), {n} rpc(s), {len(pf['messages'])} message(s), "
+                     f"{len(pf['enums'])} enum(s)")
+    for e in g["services"]:
+        out.append(f"  rpc {e['service']}/{e['rpc']} ({e['request']}) returns ({e['response']})  [{e['kind']}]")
+        out.append(f"    request {e['request']}: {', '.join(e['request_fields']) or 'no fields'}")
+        out.append(f"    response {e['response']}: {', '.join(e['response_fields']) or 'no fields'}")
+        for h in e["handlers"]:
+            out.append(f"    handled ({h['via']}): {h['at']}")
+            if h["does"]:
+                out.append(f"      does: {h['does']}")
+        if not e["handlers"]:
+            out.append("    handled: no handler found")
+        for x in e.get("registered", [])[:2]:
+            out.append(f"    registered: {x}")
+        for c in e["callers"]:
+            out.append(f"    called ({c['call']}): {c['at']}")
+    s = g["server"]
+    if any(s.values()):
+        for k in ("create", "start", "stop"):
+            out.append(f"  server {k}: " + (_short(s[k], 3) or "none"))
+    for c in g["clients"]:
+        out.append(f"  client {c['call']}{(' ' + c['method']) if c['method'] else ''}: {c['at']}")
+    out += ["  " + c for c in g["checks"]]
+    return out
+
+
+# ------------------------------------------------------------------ primer
+PRIMER = {
+    "what": f"{APP} {VERSION} (built by {AUTHOR}) read a LabVIEW VI hierarchy through LabVIEW's VI Scripting "
+            "and wrote this file. Each VI's block diagram is turned into text so a person or an AI can "
+            "review the code without LabVIEW.",
+    "how_to_read": [
+        "Start with 'overview' (text, same as the first page of vi_summary.txt): call tree, per-VI counts, "
+        "all WARN/CHECK findings, how every While Loop is paced, the communication map and the gRPC map.",
+        "'communication' lists each queue/notifier/user event/channel: who creates it, who sends which "
+        "message names from which loop, who receives, which case handles each message and what that case does.",
+        "'grpc' lists the .proto services and RPCs (request/response fields) and the VIs or event cases that "
+        "handle or call each RPC.",
+        "'vis' holds one record per VI: name, path, props (VI settings), print (LabVIEW's Print to Text: "
+        "front panel controls and types), objects (one row per block-diagram object: class, position, subVI "
+        "path, constant value XML, label, object class, size, UID, owner UID, tunnel index mode, conditional), "
+        "wires (each wire's terminals: position, is-source, name, UID, coerced, buffer, one-line data type), "
+        "frames (case/event frame names in diagram order), typedefs and cluster_types (full cluster trees).",
+        "vi_summary.txt has the same overview followed by a readable outline (LOGIC) and CHECKS for every VI."],
+    "notation": {
+        "#12": "tag of a node or structure inside one VI (numbered in diagram order); '#12 While Loop' etc.",
+        "a -> b": "data flows from source a to destination b; 'a -> b, c' = one wire branching",
+        "<-": "in structure headers, what feeds a terminal: 'stop <- \"Exit\"', 'selector <- #5 Dequeue'",
+        "[pin]": "the terminal (pin) name on a node: '#7 Build Array [element]'",
+        "<type>": "data type at the end of a dataflow line: <DBL>, <1D String>, <error>, "
+                  "<{rate: DBL, name: String}> (cluster: element: type, '+N more' when long), "
+                  "<Cfg.ctl{...}> (cluster from typedef Cfg.ctl)",
+        "\"Name\"": "a front-panel control/indicator terminal, or a constant string",
+        "const X": "a constant on the diagram",
+        "[case \"A\"] / [event ...]": "a frame of a case / event structure; 'Default' marks the default case",
+        "per element": "data enters a loop through an auto-indexing tunnel (one element per iteration)",
+        "collected / concatenated": "data leaves a loop through an indexing/concatenating tunnel (an array is built)",
+        "(coerced X->Y)": "LabVIEW converts the type at that input (coercion dot)",
+        "SR \"x\"": "shift register",
+        "Sub.vi > ...": "work done inside a subVI, charged to the caller",
+        "every iteration / in some cases": "work done on every pass of a loop / only in some case frames "
+                                           "(opposite cases of two structures on the same boolean count as every iteration)",
+        "WARN": "likely problem", "CHECK": "worth a look", "INFO": "how it works"},
+}
+
+
+def primer_text():
+    lines = ["READ ME FIRST", PRIMER["what"]] + ["  - " + x for x in PRIMER["how_to_read"][:1] +
+                                                 PRIMER["how_to_read"][-1:]]
+    lines.append("Notation:")
+    lines += [f"  {k:<26} {v}" for k, v in PRIMER["notation"].items()]
+    return "\n".join(lines)
+
+
 # ----------------------------------------------------------------- summary
 PRIORITY = {1: "background", 2: "normal", 3: "above normal", 4: "high", 5: "time critical",
             6: "subroutine"}
@@ -1672,7 +3083,7 @@ def subvi_paths(rec):
     out = []
     for row in rec.get("objects") or []:
         p = _str(row[2] if len(row) > 2 else "").strip()
-        if p and p.lower().endswith((".vi", ".vim")) and p not in out:
+        if p and p.lower().endswith((".vi", ".vim")) and not is_instance_path(p) and p not in out:
             out.append(p)
     return out
 
@@ -1715,6 +3126,32 @@ def vi_checks(rec, ctx=None):
     return res
 
 
+def control_trees(rec, ctl=None):
+    """[(control, type tree)] for the front-panel clusters (and arrays of clusters) of a VI,
+    typedef names filled in."""
+    ctl = parse_controls(rec.get("print", "")) if ctl is None else ctl
+    known = [(_sig(tr), tr, name) for name, tr in (rec.get("typedefs") or {}).items()]
+    out = []
+    for c in ctl:
+        tr = fix_tree(print_tree(c), known)
+        inner = tr["of"] if tr["k"] == "array" else tr
+        if inner["k"] == "cluster" and not is_error_cluster(inner):
+            out.append((c, tr))
+    return out
+
+
+def cluster_block(rec, ctl=None):
+    """Header lines that expand every cluster input/output, element by element."""
+    out = []
+    for c, tr in control_trees(rec, ctl):
+        inner = tr["of"] if tr["k"] == "array" else tr
+        what = (f"{tr['dims']}D array of " if tr["k"] == "array" else "") + \
+               (inner.get("typedef") or "cluster") + f" of {inner['nelts']}"
+        out.append(f"  {c['name']} ({'output' if c['indicator'] else 'input'}): {what}")
+        out += type_lines(inner, "    ")
+    return (["Cluster contents:"] + out) if out else []
+
+
 def summarize(rec, ctx=None):
     p = rec.get("props") or {}
     out = [f"VI: {rec.get('name', '')}", f"Path: {rec.get('path', '')}"]
@@ -1728,8 +3165,11 @@ def summarize(rec, ctx=None):
     fmt = lambda c: f"{c['name']} [{c['type']}]" if c["type"] else c["name"]
     out.append("Inputs: " + ("; ".join(fmt(c) for c in ctl if not c["indicator"]) or "none"))
     out.append("Outputs: " + ("; ".join(fmt(c) for c in ctl if c["indicator"]) or "none"))
+    out += cluster_block(rec, ctl)
     subs = sorted({ntpath.basename(x) for x in subvi_paths(rec)})
     out.append("SubVIs: " + (", ".join(subs) or "none"))
+    if rec.get("typedefs"):
+        out.append("Typedefs: " + ", ".join(sorted(rec["typedefs"])))
     m, d, _ = _model_for(rec, ctx)
     if m is None:
         out += ["", "LOGIC", "  (block diagram not readable: password-protected, or no diagram)"]
@@ -1807,6 +3247,8 @@ def overview(ctx):
         out += ["    " + c for c in bad]
     out += ["", "LOOPS  (how each While Loop is paced, and what runs on every iteration)"]
     out += [f"  {name} {txt}" for name, txt in loops] or ["  no while loops"]
+    out += comm_lines(ctx.comm())
+    out += grpc_lines(ctx.grpc())
     if ctx.errors:
         out += ["", "ERRORS"] + [f"  {p}: {e}" for p, e in ctx.errors.items()]
     return "\n".join(out)
@@ -1848,21 +3290,47 @@ def walk(lv, roots, skip_lib=True, on_progress=None):
         for sp in reversed(subvi_paths(results[key])):
             if not (skip_lib and is_library(sp)):
                 stack.append((me, sp))
+    repair_types(results)
     return results, errors, tree
+
+
+def repair_types(results):
+    """Second pass over all VIs: clusters still cut short, or not yet named after a typedef, are
+    completed from the typedefs and complete clusters of every other VI in the export."""
+    known = [(_sig(tr), tr, name) for r in results.values() for name, tr in (r.get("typedefs") or {}).items()]
+    known += [(_sig(c), c, "") for r in results.values() for tr in (r.get("cluster_types") or {}).values()
+              for c in _clusters(tr) if not c.get("trunc") and _sig(c)]
+    for r in results.values():
+        ct = r.get("cluster_types") or {}
+        new = {}
+        for line, tr in list(ct.items()):
+            fixed = type_line(fix_tree(tr, known))
+            if fixed != line:
+                new[line] = fixed
+        if not new:
+            continue
+        r["cluster_types"] = {new.get(k, k): v for k, v in ct.items()}
+        for w in r.get("wires") or []:
+            for t in _wire_terms(w):
+                if len(t) > 6 and t[6] in new:
+                    t[6] = new[t[6]]
 
 
 def save(results, errors, folder, ctx=None):
     """Write vi_export.json (raw data) and vi_summary.txt (overview, then one outline per VI)."""
     ctx = ctx or Context(results, errors)
     os.makedirs(folder, exist_ok=True)
+    try:
+        ov = overview(ctx)
+    except Exception:
+        ov = f"OVERVIEW FAILED:\n{traceback.format_exc()}"
     with open(os.path.join(folder, "vi_export.json"), "w", encoding="utf-8") as f:
-        json.dump({"app": f"{APP} {VERSION}", "roots": ctx.roots, "vis": list(results.values()),
+        json.dump({"readme": PRIMER, "app": f"{APP} {VERSION}", "roots": ctx.roots, "overview": ov,
+                   "communication": ctx.comm(), "grpc": ctx.grpc(), "vis": list(results.values()),
                    "errors": errors}, f)
     with open(os.path.join(folder, "vi_summary.txt"), "w", encoding="utf-8") as f:
-        try:
-            f.write(overview(ctx) + "\n\n" + "=" * 70 + "\n\n")
-        except Exception:
-            f.write(f"OVERVIEW FAILED:\n{traceback.format_exc()}\n\n")
+        f.write(primer_text() + "\n\n" + "=" * 70 + "\n\n")
+        f.write(ov + "\n\n" + "=" * 70 + "\n\n")
         for rec in results.values():
             try:
                 f.write(summarize(rec, ctx) + "\n\n" + "=" * 70 + "\n\n")
@@ -1893,110 +3361,379 @@ def save_cfg(cfg):
         pass
 
 
+def tree_entries(results, ctx):
+    """Call-tree entries (like walk()'s) for results loaded from a vi_export.json."""
+    called = {ctx.key_of(p) for r in results.values() for p in subvi_paths(r)} - {None}
+    roots = [k for k in (ctx.key_of(r) for r in ctx.roots) if k and k not in called] or \
+        [k for k in results if k not in called] or list(results)[:1]
+    tree, seen = [], set()
+    stack = [(None, k) for k in reversed(roots)]
+    while stack:
+        parent, k = stack.pop()
+        repeat = k in seen
+        tree.append({"parent": parent, "path": results[k].get("path", ""), "key": k, "repeat": repeat})
+        if repeat:
+            continue
+        seen.add(k)
+        me = len(tree) - 1
+        for p in reversed(subvi_paths(results[k])):
+            c = ctx.key_of(p)
+            if c and c != k:
+                stack.append((me, c))
+    return tree
+
+
+THEMES = {
+    "light": {"bg": "#f4f6f9", "panel": "#ffffff", "text": "#1d2330", "muted": "#5d6675", "line": "#dde1e7",
+              "accent": "#1f6feb", "accent_fg": "#ffffff", "head": "#1b2433", "head_fg": "#ffffff",
+              "warn": "#c62828", "check": "#a35f00", "info": "#1565c0", "tag": "#7b3fbf", "str": "#2e7d32",
+              "type": "#6b7280", "frame": "#00796b", "sel": "#cfe0ff", "hit": "#ffe58a"},
+    "dark": {"bg": "#14171c", "panel": "#1b1f26", "text": "#e6e9ee", "muted": "#9aa3b0", "line": "#2c323c",
+             "accent": "#58a6ff", "accent_fg": "#0b1220", "head": "#0d1117", "head_fg": "#e6e9ee",
+             "warn": "#ff6b6b", "check": "#f0b429", "info": "#6cb6ff", "tag": "#c792ea", "str": "#a5d6a7",
+             "type": "#8b95a5", "frame": "#4dd0c4", "sel": "#2b3a55", "hit": "#6b5a12"},
+}
+HIGHLIGHT = [("warn", r"^\s*WARN\b.*$"), ("check", r"^\s*CHECK\b.*$"), ("info", r"^\s*INFO\b.*$"),
+             ("head", r"^(VI: .*|[A-Z][A-Z ]{3,}[A-Z](  .*)?|READ ME FIRST)$"), ("frame", r"\[(case|event|frame)[^\]]*\]"),
+             ("tag", r"#\d+"), ("str", r'"[^"\n]*"'), ("type", r"<[^<>\n]+>\s*$")]
+
+
 def gui():
     import tkinter as tk
+    import webbrowser
     from tkinter import filedialog, messagebox, ttk
 
     class App(tk.Tk):
         def __init__(self):
             super().__init__()
-            self.title(f"{APP}  -  {AUTHOR}")
-            self.geometry("1200x760")
-            self.minsize(900, 500)
+            self.title(f"{APP}  -  {CREDIT}")
+            self.geometry("1320x820")
+            self.minsize(1000, 600)
             self.cfg = load_cfg()
             self.q = queue.Queue()
             self.results, self.errors, self.entries, self.ctx, self.ov = {}, {}, [], None, ""
-            self.running = False
+            self.json_path, self.docs_path, self.running = "", "", False
             saved = self.cfg.get("helpers", "")
             self.helpers = tk.StringVar(value=find_helpers(saved if saved and os.path.exists(saved) else ""))
             self.target = tk.StringVar(value=self.cfg.get("target", ""))
+            self.proto = tk.StringVar(value=self.cfg.get("proto", ""))
+            self.outdir = tk.StringVar(value=self.cfg.get("outdir", os.path.join(os.path.expanduser("~"), "VI_Exporter_output")))
             self.skip_lib = tk.BooleanVar(value=self.cfg.get("skip_lib", True))
-            self.font_size = tk.IntVar(value=self.cfg.get("font_size", 13))
-            self.status = tk.StringVar(value="Pick a target VI or folder, then Run.")
+            self.auto_docs = tk.BooleanVar(value=self.cfg.get("auto_docs", True))
+            self.font_size = tk.IntVar(value=self.cfg.get("font_size", 11))
+            self.theme = self.cfg.get("theme", "light")
+            self.status = tk.StringVar(value="Pick a target VI or folder and press Run, or open an existing export.")
+            self.style = ttk.Style(self)
+            self.style.theme_use("clam")
             self._build()
+            self._apply_theme()
             self.font_size.trace_add("write", lambda *_: self._apply_font())
             self.protocol("WM_DELETE_WINDOW", self._close)
             self.after(100, self._poll)
 
-        def _row(self, parent, r, label, var, buttons):
-            ttk.Label(parent, text=label, width=12).grid(row=r, column=0, sticky="w", pady=2)
-            ttk.Entry(parent, textvariable=var).grid(row=r, column=1, sticky="ew", padx=4)
+        # ---------------- layout
+        def _build(self):
+            self._menu()
+            self.header = tk.Frame(self, height=58)
+            self.header.pack(fill="x")
+            self.h_title = tk.Label(self.header, text=APP, font=("Segoe UI Semibold", 17))
+            self.h_title.pack(side="left", padx=(18, 8), pady=10)
+            self.h_sub = tk.Label(self.header, text="LabVIEW code reviewer and documentation generator",
+                                  font=("Segoe UI", 10))
+            self.h_sub.pack(side="left", pady=(14, 8))
+            self.h_credit = tk.Label(self.header, text=f"{CREDIT}  |  v{VERSION}", font=("Segoe UI", 10))
+            self.h_credit.pack(side="right", padx=18)
+            ttk.Button(self.header, text="Light / dark", command=self._toggle_theme,
+                       style="Head.TButton").pack(side="right", padx=4)
+            self.nb = ttk.Notebook(self)
+            self.nb.pack(fill="both", expand=True, padx=10, pady=(8, 0))
+            self._tab_run()
+            self._tab_explorer()
+            self._tab_checks()
+            self.comm_text = self._text_tab("Communication")
+            self.grpc_text = self._text_tab("gRPC")
+            self._tab_docs()
+            bar = ttk.Frame(self, style="Bar.TFrame", padding=(10, 4))
+            bar.pack(fill="x", side="bottom")
+            ttk.Label(bar, textvariable=self.status, style="Bar.TLabel").pack(side="left")
+            self.prog = ttk.Progressbar(bar, mode="indeterminate", length=180)
+            self.prog.pack(side="right")
+
+        def _menu(self):
+            m = tk.Menu(self)
+            f = tk.Menu(m, tearoff=False)
+            f.add_command(label="Open export (vi_export.json)...", command=self._open_json, accelerator="Ctrl+O")
+            f.add_command(label="Save JSON + text...", command=self._save, accelerator="Ctrl+S")
+            f.add_separator()
+            f.add_command(label="Exit", command=self._close)
+            m.add_cascade(label="File", menu=f)
+            v = tk.Menu(m, tearoff=False)
+            v.add_command(label="Light / dark theme", command=self._toggle_theme)
+            v.add_command(label="Larger text", command=lambda: self.font_size.set(self.font_size.get() + 1))
+            v.add_command(label="Smaller text", command=lambda: self.font_size.set(max(8, self.font_size.get() - 1)))
+            m.add_cascade(label="View", menu=v)
+            d = tk.Menu(m, tearoff=False)
+            d.add_command(label="Build documentation", command=self._build_docs, accelerator="F7")
+            d.add_command(label="Open documentation in browser", command=lambda: self._open_docs(""))
+            d.add_command(label="Open Markdown (docs.md)", command=self._open_md)
+            m.add_cascade(label="Documentation", menu=d)
+            h = tk.Menu(m, tearoff=False)
+            h.add_command(label="About", command=self._about)
+            m.add_cascade(label="Help", menu=h)
+            self.config(menu=m)
+            self.bind("<Control-o>", lambda e: self._open_json())
+            self.bind("<Control-s>", lambda e: self._save())
+            self.bind("<F5>", lambda e: self._run())
+            self.bind("<F7>", lambda e: self._build_docs())
+
+        def _field(self, parent, r, label, var, buttons, combo=None):
+            ttk.Label(parent, text=label, style="Card.TLabel").grid(row=r, column=0, sticky="w", pady=5, padx=(0, 10))
+            if combo is not None:
+                w = ttk.Combobox(parent, textvariable=var, values=combo)
+            else:
+                w = ttk.Entry(parent, textvariable=var)
+            w.grid(row=r, column=1, sticky="ew", padx=4)
             for i, (txt, cmd) in enumerate(buttons):
                 ttk.Button(parent, text=txt, command=cmd).grid(row=r, column=2 + i, padx=2)
+            return w
 
-        def _header(self):
-            bar = tk.Frame(self, background="white")
-            bar.pack(fill="x")
-            logo = resource("logo.png")
-            if logo:
-                try:
-                    img = tk.PhotoImage(file=logo)
-                    step = max(1, img.height() // 56)
-                    self._logo = img.subsample(step, step)
-                    tk.Label(bar, image=self._logo, background="white").pack(side="left", padx=(12, 6), pady=6)
-                except tk.TclError:
-                    pass
-            tk.Label(bar, text=APP, font=("Segoe UI", 16, "bold"), background="white").pack(side="left", padx=8, pady=8)
-            tk.Label(bar, text=f"{CREDIT}  |  v{VERSION}", font=("Segoe UI", 10),
-                     foreground="#555555", background="white").pack(side="right", padx=12)
-            ttk.Separator(self, orient="horizontal").pack(fill="x")
+        def _tab_run(self):
+            tab = ttk.Frame(self.nb, padding=16)
+            self.nb.add(tab, text="  Run  ")
+            card = ttk.Frame(tab, style="Card.TFrame", padding=16)
+            card.pack(fill="x")
+            card.columnconfigure(1, weight=1)
+            ttk.Label(card, text="Export settings", style="CardHead.TLabel").grid(row=0, column=0, columnspan=4, sticky="w", pady=(0, 8))
+            self.target_box = self._field(card, 1, "Target VI or folder", self.target,
+                                          [("VI...", self._pick_vi), ("Folder...", self._pick_folder)],
+                                          combo=self.cfg.get("recent", []))
+            self._field(card, 2, ".proto (optional)", self.proto, [("File...", self._pick_proto), ("Folder...", self._pick_proto_dir)])
+            self._field(card, 3, "Output folder", self.outdir, [("Browse...", self._pick_out)])
+            self._field(card, 4, "LabVIEW helper VIs", self.helpers, [("Browse...", self._pick_helpers)])
+            opts = ttk.Frame(card, style="Card.TFrame")
+            opts.grid(row=5, column=0, columnspan=4, sticky="w", pady=(8, 0))
+            ttk.Checkbutton(opts, text="Skip vi.lib, user.lib and instr.lib", variable=self.skip_lib,
+                            style="Card.TCheckbutton").pack(side="left")
+            ttk.Checkbutton(opts, text="Save and build documentation after the run", variable=self.auto_docs,
+                            style="Card.TCheckbutton").pack(side="left", padx=18)
+            btns = ttk.Frame(tab)
+            btns.pack(fill="x", pady=12)
+            self.run_btn = ttk.Button(btns, text="Run export  (F5)", style="Accent.TButton", command=self._run)
+            self.run_btn.pack(side="left")
+            ttk.Button(btns, text="Open existing export...", command=self._open_json).pack(side="left", padx=8)
+            ttk.Label(tab, text="Progress", style="Muted.TLabel").pack(anchor="w")
+            self.log = tk.Text(tab, height=14, relief="flat", wrap="none", padx=10, pady=8, state="disabled")
+            self.log.pack(fill="both", expand=True, pady=(4, 0))
 
-        def _build(self):
-            self._header()
-            top = ttk.Frame(self, padding=8)
-            top.pack(fill="x")
-            top.columnconfigure(1, weight=1)
-            self._row(top, 0, "LabVIEW side", self.helpers, [("Browse...", self._pick_helpers)])
-            self._row(top, 1, "Target", self.target, [("VI...", self._pick_vi), ("Folder...", self._pick_folder)])
-            opts = ttk.Frame(top)
-            opts.grid(row=2, column=0, columnspan=4, sticky="ew", pady=(6, 0))
-            ttk.Checkbutton(opts, text="Skip vi.lib, user.lib and instr.lib", variable=self.skip_lib).pack(side="left")
-            ttk.Label(opts, text="     Text size").pack(side="left")
-            ttk.Spinbox(opts, from_=9, to=28, width=4, textvariable=self.font_size).pack(side="left", padx=4)
-            self.run_btn = ttk.Button(opts, text="Run", command=self._run)
-            self.run_btn.pack(side="right")
-            self.prog = ttk.Progressbar(opts, mode="indeterminate", length=200)
-            self.prog.pack(side="right", padx=8)
-            body = ttk.PanedWindow(self, orient="horizontal")
-            body.pack(fill="both", expand=True, padx=8)
-            left = ttk.Frame(body)
+        def _tab_explorer(self):
+            tab = ttk.Frame(self.nb, padding=(0, 8, 0, 0))
+            self.nb.add(tab, text="  Explorer  ")
+            pw = ttk.PanedWindow(tab, orient="horizontal")
+            pw.pack(fill="both", expand=True)
+            left = ttk.Frame(pw)
+            self.filter = tk.StringVar()
+            fe = ttk.Entry(left, textvariable=self.filter)
+            fe.pack(fill="x", pady=(0, 6))
+            fe.insert(0, "")
+            self.filter.trace_add("write", lambda *_: self._fill_tree())
             self.tree = ttk.Treeview(left, show="tree", selectmode="browse")
             sb = ttk.Scrollbar(left, orient="vertical", command=self.tree.yview)
             self.tree.configure(yscrollcommand=sb.set)
             self.tree.pack(side="left", fill="both", expand=True)
             sb.pack(side="right", fill="y")
             self.tree.bind("<<TreeviewSelect>>", self._show)
-            body.add(left, weight=1)
-            right = ttk.Frame(body)
-            self.text = tk.Text(right, wrap="none", padx=14, pady=12, relief="flat",
-                                background="white", foreground="black")
-            sb2 = ttk.Scrollbar(right, orient="vertical", command=self.text.yview)
-            sb3 = ttk.Scrollbar(right, orient="horizontal", command=self.text.xview)
-            self.text.configure(yscrollcommand=sb2.set, xscrollcommand=sb3.set, state="disabled")
-            sb3.pack(side="bottom", fill="x")
-            self.text.pack(side="left", fill="both", expand=True)
-            sb2.pack(side="right", fill="y")
-            body.add(right, weight=3)
+            pw.add(left, weight=1)
+            right = ttk.Frame(pw)
+            find = ttk.Frame(right)
+            find.pack(fill="x", pady=(0, 6))
+            ttk.Label(find, text="Find").pack(side="left")
+            self.find = tk.StringVar()
+            fe2 = ttk.Entry(find, textvariable=self.find, width=34)
+            fe2.pack(side="left", padx=6)
+            fe2.bind("<Return>", lambda e: self._find_next())
+            ttk.Button(find, text="Next", command=self._find_next).pack(side="left")
+            ttk.Button(find, text="Copy page", command=self._copy).pack(side="right")
+            ttk.Spinbox(find, from_=8, to=28, width=4, textvariable=self.font_size).pack(side="right", padx=6)
+            ttk.Label(find, text="Text size").pack(side="right")
+            self.text = self._textbox(right)
+            pw.add(right, weight=4)
+
+        def _textbox(self, parent):
+            box = ttk.Frame(parent)
+            box.pack(fill="both", expand=True)
+            t = tk.Text(box, wrap="none", padx=14, pady=10, relief="flat", state="disabled", undo=False)
+            sy = ttk.Scrollbar(box, orient="vertical", command=t.yview)
+            sx = ttk.Scrollbar(box, orient="horizontal", command=t.xview)
+            t.configure(yscrollcommand=sy.set, xscrollcommand=sx.set)
+            sx.pack(side="bottom", fill="x")
+            sy.pack(side="right", fill="y")
+            t.pack(side="left", fill="both", expand=True)
+            self.__dict__.setdefault("texts", []).append(t)
+            return t
+
+        def _text_tab(self, name):
+            tab = ttk.Frame(self.nb, padding=(0, 8, 0, 0))
+            self.nb.add(tab, text=f"  {name}  ")
+            return self._textbox(tab)
+
+        def _tab_checks(self):
+            tab = ttk.Frame(self.nb, padding=(0, 8, 0, 0))
+            self.nb.add(tab, text="  Checks  ")
+            bar = ttk.Frame(tab)
+            bar.pack(fill="x", pady=(0, 6))
+            self.sev = {s: tk.BooleanVar(value=s != "INFO") for s in ("WARN", "CHECK", "INFO")}
+            for s, v in self.sev.items():
+                ttk.Checkbutton(bar, text=s, variable=v, command=self._fill_checks).pack(side="left", padx=(0, 10))
+            ttk.Label(bar, text="VI").pack(side="left", padx=(12, 4))
+            self.chk_vi = ttk.Combobox(bar, values=["All VIs"], state="readonly", width=34)
+            self.chk_vi.set("All VIs")
+            self.chk_vi.pack(side="left")
+            self.chk_vi.bind("<<ComboboxSelected>>", lambda e: self._fill_checks())
+            ttk.Label(bar, text="Contains").pack(side="left", padx=(12, 4))
+            self.chk_q = tk.StringVar()
+            ttk.Entry(bar, textvariable=self.chk_q, width=28).pack(side="left")
+            self.chk_q.trace_add("write", lambda *_: self._fill_checks())
+            self.chk_count = ttk.Label(bar, style="Muted.TLabel")
+            self.chk_count.pack(side="right")
+            cols = ("sev", "vi", "text")
+            self.chk = ttk.Treeview(tab, columns=cols, show="headings", selectmode="browse")
+            for c, w, h in (("sev", 70, "Severity"), ("vi", 230, "Where"), ("text", 900, "Finding")):
+                self.chk.heading(c, text=h)
+                self.chk.column(c, width=w, stretch=c == "text", anchor="w")
+            sb = ttk.Scrollbar(tab, orient="vertical", command=self.chk.yview)
+            self.chk.configure(yscrollcommand=sb.set)
+            self.chk_detail = tk.Text(tab, height=5, wrap="word", relief="flat", padx=10, pady=6, state="disabled")
+            self.chk_detail.pack(side="bottom", fill="x", pady=(6, 0))
+            self.texts_extra = [self.chk_detail]
+            sb.pack(side="right", fill="y")
+            self.chk.pack(fill="both", expand=True)
+            self.chk.bind("<<TreeviewSelect>>", self._check_detail)
+            self.chk.bind("<Double-1>", self._check_jump)
+            self.all_checks = []
+
+        def _tab_docs(self):
+            tab = ttk.Frame(self.nb, padding=16)
+            self.nb.add(tab, text="  Documentation  ")
+            card = ttk.Frame(tab, style="Card.TFrame", padding=16)
+            card.pack(fill="x")
+            ttk.Label(card, text="Documentation for people who need to understand the code", style="CardHead.TLabel").pack(anchor="w")
+            ttk.Label(card, style="Card.TLabel", wraplength=1100, justify="left", text=(
+                "Overview, architecture (design patterns, parallel loops, communication diagram), flow diagrams "
+                "(message flows, startup to shutdown, gRPC requests), a logic block diagram and reference page for "
+                "every VI, and every issue with a suggested fix. It is an offline web page: diagrams can be zoomed, "
+                "dragged and clicked, and everything is searchable. A Markdown copy (docs.md) is written too.")).pack(anchor="w", pady=(6, 10))
+            row = ttk.Frame(card, style="Card.TFrame")
+            row.pack(anchor="w")
+            ttk.Button(row, text="Build documentation  (F7)", style="Accent.TButton", command=self._build_docs).pack(side="left")
+            ttk.Button(row, text="Open in browser", command=lambda: self._open_docs("")).pack(side="left", padx=6)
+            ttk.Button(row, text="Open Markdown", command=self._open_md).pack(side="left")
+            ttk.Button(row, text="Open folder", command=self._open_docs_folder).pack(side="left", padx=6)
+            self.docs_status = ttk.Label(card, style="Muted.TLabel", text="Not built yet.")
+            self.docs_status.pack(anchor="w", pady=(10, 0))
+            ttk.Label(tab, text="Pages (double-click to open)", style="Muted.TLabel").pack(anchor="w", pady=(14, 4))
+            self.pages = ttk.Treeview(tab, show="tree", selectmode="browse")
+            self.pages.pack(fill="both", expand=True)
+            self.pages.bind("<Double-1>", lambda e: self._open_docs(self.pages.focus()))
+
+        # ---------------- theme
+        def _apply_theme(self):
+            c = THEMES[self.theme]
+            s = self.style
+            s.configure(".", background=c["bg"], foreground=c["text"], fieldbackground=c["panel"], bordercolor=c["line"],
+                        lightcolor=c["bg"], darkcolor=c["bg"], troughcolor=c["bg"], font=("Segoe UI", 10))
+            s.configure("TFrame", background=c["bg"])
+            s.configure("Card.TFrame", background=c["panel"], relief="solid", borderwidth=1)
+            s.configure("Bar.TFrame", background=c["panel"])
+            for name, bg in (("TLabel", c["bg"]), ("Card.TLabel", c["panel"]), ("Bar.TLabel", c["panel"])):
+                s.configure(name, background=bg, foreground=c["text"])
+            s.configure("CardHead.TLabel", background=c["panel"], foreground=c["text"], font=("Segoe UI Semibold", 12))
+            s.configure("Muted.TLabel", background=c["bg"], foreground=c["muted"])
+            s.configure("TCheckbutton", background=c["bg"], foreground=c["text"])
+            s.configure("Card.TCheckbutton", background=c["panel"], foreground=c["text"])
+            s.map("TCheckbutton", background=[("active", c["bg"])])
+            s.map("Card.TCheckbutton", background=[("active", c["panel"])])
+            s.configure("TButton", background=c["panel"], foreground=c["text"], padding=(10, 5), borderwidth=1)
+            s.map("TButton", background=[("active", c["sel"])])
+            s.configure("Accent.TButton", background=c["accent"], foreground=c["accent_fg"], padding=(14, 6),
+                        font=("Segoe UI Semibold", 10))
+            s.map("Accent.TButton", background=[("active", c["accent"]), ("disabled", c["line"])])
+            s.configure("Head.TButton", background=c["head"], foreground=c["head_fg"], borderwidth=0, padding=(8, 3))
+            s.map("Head.TButton", background=[("active", c["accent"])])
+            s.configure("TNotebook", background=c["bg"], borderwidth=0)
+            s.configure("TNotebook.Tab", background=c["bg"], foreground=c["muted"], padding=(14, 6), borderwidth=0)
+            s.map("TNotebook.Tab", background=[("selected", c["panel"])], foreground=[("selected", c["accent"])])
+            s.configure("Treeview", background=c["panel"], fieldbackground=c["panel"], foreground=c["text"], rowheight=24,
+                        borderwidth=0)
+            s.map("Treeview", background=[("selected", c["sel"])], foreground=[("selected", c["text"])])
+            s.configure("Treeview.Heading", background=c["bg"], foreground=c["muted"], font=("Segoe UI Semibold", 9))
+            s.configure("TEntry", fieldbackground=c["panel"], foreground=c["text"], insertcolor=c["text"])
+            s.configure("TCombobox", fieldbackground=c["panel"], foreground=c["text"])
+            s.configure("TSpinbox", fieldbackground=c["panel"], foreground=c["text"])
+            self.configure(background=c["bg"])
+            self.header.configure(background=c["head"])
+            for w in (self.h_title, self.h_sub, self.h_credit):
+                w.configure(background=c["head"], foreground=c["head_fg"] if w is self.h_title else "#aab3c2")
+            for t in self.texts + self.texts_extra + [self.log]:
+                t.configure(background=c["panel"], foreground=c["text"], insertbackground=c["text"],
+                            selectbackground=c["sel"], highlightthickness=1, highlightbackground=c["line"],
+                            highlightcolor=c["line"])
+                for tag in ("warn", "check", "info", "tag", "str", "type", "frame"):
+                    t.tag_configure(tag, foreground=c[tag])
+                t.tag_configure("head", foreground=c["accent"], font=("Consolas", self.font_size.get(), "bold"))
+                t.tag_configure("hit", background=c["hit"])
+            for sv in ("warn", "check", "info"):
+                self.chk.tag_configure(sv, foreground=c[sv])
             self._apply_font()
-            bottom = ttk.Frame(self, padding=8)
-            bottom.pack(fill="x")
-            ttk.Label(bottom, textvariable=self.status).pack(side="left")
-            ttk.Button(bottom, text="Save JSON + text...", command=self._save).pack(side="right")
-            ttk.Button(bottom, text="Copy summary", command=self._copy).pack(side="right", padx=6)
+
+        def _toggle_theme(self):
+            self.theme = "dark" if self.theme == "light" else "light"
+            self._apply_theme()
 
         def _apply_font(self):
             try:
-                size = int(self.font_size.get())
+                size = max(8, min(int(self.font_size.get()), 40))
             except (tk.TclError, ValueError):
                 return
-            self.text.configure(font=("Consolas", max(8, min(size, 40))))
+            for t in self.texts + [self.log]:
+                t.configure(font=("Consolas", size))
+                t.tag_configure("head", font=("Consolas", size, "bold"))
+            self.chk_detail.configure(font=("Segoe UI", 10))
 
-        def _set_text(self, s):
-            self.text.configure(state="normal")
-            self.text.delete("1.0", "end")
-            self.text.insert("1.0", s)
-            self.text.configure(state="disabled")
+        # ---------------- text helpers
+        def _set_text(self, t, s):
+            t.configure(state="normal")
+            t.delete("1.0", "end")
+            t.insert("1.0", s)
+            if len(s) < 600000:                       # colour the outline (skipped for huge pages)
+                for i, line in enumerate(s.split("\n"), 1):
+                    for tag, pat in HIGHLIGHT:
+                        for m in re.finditer(pat, line):
+                            t.tag_add(tag, f"{i}.{m.start()}", f"{i}.{m.end()}")
+            t.configure(state="disabled")
 
+        def _logline(self, s):
+            self.log.configure(state="normal")
+            self.log.insert("end", s + "\n")
+            self.log.see("end")
+            self.log.configure(state="disabled")
+
+        def _find_next(self):
+            q = self.find.get()
+            t = self.text
+            t.tag_remove("hit", "1.0", "end")
+            if not q:
+                return
+            start = t.index("insert")
+            idx = t.search(q, start + "+1c", nocase=True, stopindex="end") or t.search(q, "1.0", nocase=True)
+            if not idx:
+                self.status.set(f'"{q}" not found.')
+                return
+            end = f"{idx}+{len(q)}c"
+            t.tag_add("hit", idx, end)
+            t.mark_set("insert", idx)
+            t.see(idx)
+
+        # ---------------- pickers
         def _pick_helpers(self):
             p = filedialog.askdirectory(title="Select the folder with VD_Objects.vi and VD_Wires.vi")
             if p:
@@ -2012,11 +3749,32 @@ def gui():
             if p:
                 self.target.set(os.path.normpath(p))
 
-        def _remember(self):
-            self.cfg.update(helpers=self.helpers.get(), target=self.target.get(),
-                            skip_lib=self.skip_lib.get(), font_size=self.font_size.get())
-            save_cfg(self.cfg)
+        def _pick_proto(self):
+            p = filedialog.askopenfilename(title="Select a .proto file (gRPC)",
+                                           filetypes=[("Protocol Buffers", "*.proto"), ("All files", "*.*")])
+            if p:
+                self.proto.set(os.path.normpath(p))
 
+        def _pick_proto_dir(self):
+            p = filedialog.askdirectory(title="Select a folder of .proto files")
+            if p:
+                self.proto.set(os.path.normpath(p))
+
+        def _pick_out(self):
+            p = filedialog.askdirectory(title="Folder for vi_export.json, vi_summary.txt and the documentation")
+            if p:
+                self.outdir.set(os.path.normpath(p))
+
+        def _remember(self):
+            recent = [self.target.get()] + [r for r in self.cfg.get("recent", []) if r != self.target.get()]
+            self.cfg.update(helpers=self.helpers.get(), target=self.target.get(), proto=self.proto.get(),
+                            outdir=self.outdir.get(), skip_lib=self.skip_lib.get(), auto_docs=self.auto_docs.get(),
+                            font_size=self.font_size.get(), theme=self.theme,
+                            recent=[r for r in recent if r][:10])
+            save_cfg(self.cfg)
+            self.target_box.configure(values=self.cfg["recent"])
+
+        # ---------------- run
         def _run(self):
             if self.running:
                 return
@@ -2024,37 +3782,39 @@ def gui():
             tgt = self.target.get().strip()
             if not hd:
                 messagebox.showerror(APP, "LabVIEW helper VIs not found.\n\nKeep VD_Objects.vi and "
-                                     "VD_Wires.vi next to this app:\n" + app_dir()
-                                     + "\n\nor pick their folder with Browse.")
+                                     "VD_Wires.vi next to this app:\n" + app_dir() + "\n\nor pick their folder.")
                 return
             self.helpers.set(hd)
             if not os.path.exists(tgt):
                 messagebox.showerror(APP, "Target VI or folder not found.")
                 return
-            self._remember()
             roots = find_vis(tgt) if os.path.isdir(tgt) else [tgt]
             mine = {os.path.normcase(os.path.abspath(os.path.join(hd, h))) for h in HELPERS}
             roots = [r for r in roots if os.path.normcase(os.path.abspath(r)) not in mine]
             if not roots:
                 messagebox.showinfo(APP, "No VIs found there.")
                 return
-            self.tree.delete(*self.tree.get_children())
-            self._set_text("")
+            pr = self.proto.get().strip()
+            if pr and not os.path.exists(pr):
+                messagebox.showerror(APP, ".proto file or folder not found (leave it empty to search near the VI).")
+                return
+            self._remember()
             self.running = True
             self.run_btn.configure(state="disabled")
             self.prog.start(12)
             self.status.set("Starting LabVIEW...")
-            threading.Thread(target=self._worker, args=(hd, roots, self.skip_lib.get()), daemon=True).start()
+            self._logline(f"Export of {tgt}")
+            threading.Thread(target=self._worker, args=(hd, roots, self.skip_lib.get(), pr), daemon=True).start()
 
-        def _worker(self, hd, roots, skip):
+        def _worker(self, hd, roots, skip, pr=""):
             try:
                 lv = LabVIEW(hd)
                 results, errors, tree = walk(lv, roots, skip,
                                              lambda p, n: self.q.put(("progress", f"VI {n}: {os.path.basename(p)}")))
                 self.q.put(("progress", f"checks across {len(results)} VIs"))
-                ctx = Context(results, errors, roots, tree)
+                ctx = Context(results, errors, roots, tree, load_protos(find_protos(pr, roots)))
                 try:
-                    ov = overview(ctx)                       # builds every model and check once
+                    ov = overview(ctx)
                 except Exception:
                     ov = "OVERVIEW FAILED\n\n" + traceback.format_exc()
                 self.q.put(("done", (results, errors, tree, ctx, ov)))
@@ -2067,11 +3827,15 @@ def gui():
                     kind_, val = self.q.get_nowait()
                     if kind_ == "progress":
                         self.status.set("Reading " + val)
+                        self._logline(val)
                     elif kind_ == "done":
                         self._finish(*val)
+                    elif kind_ == "docs":
+                        self._docs_done(val)
                     elif kind_ == "fail":
                         self._stop()
                         self.status.set("Failed - see the message.")
+                        self._logline(val)
                         messagebox.showerror(APP, val[-1500:])
             except queue.Empty:
                 pass
@@ -2082,19 +3846,50 @@ def gui():
             self.prog.stop()
             self.run_btn.configure(state="normal")
 
-        def _finish(self, results, errors, entries, ctx, ov):
+        def _finish(self, results, errors, entries, ctx, ov, json_path=""):
             self._stop()
             self.results, self.errors, self.entries, self.ctx, self.ov = results, errors, entries, ctx, ov
+            self.json_path = json_path
+            self._fill_tree()
+            self._set_text(self.comm_text, "\n".join(comm_lines(ctx.comm())[1:]))
+            self._set_text(self.grpc_text, "\n".join(grpc_lines(ctx.grpc())[1:]))
+            self._collect_checks()
+            self._fill_checks()
+            msg = f"{len(results)} VIs read, {len(errors)} errors."
+            self._logline("Done: " + msg)
+            self.status.set("Done: " + msg)
+            self.nb.select(1)
+            if not json_path and self.auto_docs.get() and self.outdir.get().strip():
+                folder = self.outdir.get().strip()
+                try:
+                    save(results, errors, folder, ctx)
+                    self.json_path = os.path.join(folder, "vi_export.json")
+                    self._logline(f"Saved vi_export.json and vi_summary.txt to {folder}")
+                    self._build_docs()
+                except Exception as e:
+                    self._logline(f"Save failed: {e}")
+
+        # ---------------- explorer
+        def _fill_tree(self):
+            self.tree.delete(*self.tree.get_children())
+            if not self.results and not self.errors:
+                return
+            q = self.filter.get().strip().lower()
             self.tree.insert("", "end", iid="ov", text="Overview (all VIs)")
-            for i, e in enumerate(entries):
+            if q:                                    # flat list of matches
+                for i, e in enumerate(self.entries):
+                    name = os.path.basename(e["path"])
+                    if q in name.lower() and not e["repeat"]:
+                        self.tree.insert("", "end", iid=str(i), text=name)
+                return
+            for i, e in enumerate(self.entries):
                 name = os.path.basename(e["path"])
                 if e["repeat"]:
                     name += "  (again)"
-                elif e["key"] in errors:
+                elif e["key"] in self.errors:
                     name += "  ERROR"
                 parent = "" if e["parent"] is None else str(e["parent"])
-                self.tree.insert(parent, "end", iid=str(i), text=name, open=True)
-            self.status.set(f"Done: {len(results)} VIs read, {len(errors)} errors.")
+                self.tree.insert(parent, "end", iid=str(i), text=name, open=e["parent"] is None)
             self.tree.selection_set("ov")
 
         def _show(self, _=None):
@@ -2102,32 +3897,187 @@ def gui():
             if not sel:
                 return
             if sel[0] == "ov":
-                self._set_text(self.ov)
+                self._set_text(self.text, self.ov)
                 return
             e = self.entries[int(sel[0])]
             if e["key"] in self.results:
                 try:
-                    self._set_text(summarize(self.results[e["key"]], self.ctx))
+                    self._set_text(self.text, summarize(self.results[e["key"]], self.ctx))
                 except Exception:
-                    self._set_text(traceback.format_exc())
+                    self._set_text(self.text, traceback.format_exc())
             elif e["key"] in self.errors:
-                self._set_text(f"{e['path']}\n\nERROR: {self.errors[e['key']]}")
-            else:
-                self._set_text(e["path"])
+                self._set_text(self.text, f"{e['path']}\n\nERROR: {self.errors[e['key']]}")
+
+        def _select_vi(self, key):
+            for i, e in enumerate(self.entries):
+                if e["key"] == key and not e["repeat"]:
+                    self.filter.set("")
+                    self.nb.select(1)
+                    self.tree.see(str(i))
+                    self.tree.selection_set(str(i))
+                    return
+
+        # ---------------- checks
+        def _collect_checks(self):
+            rows = []
+            for key, rec in self.results.items():
+                try:
+                    for c in vi_checks(rec, self.ctx):
+                        rows.append((c[:5].strip(), rec.get("name", ""), c[5:].strip(), key))
+                except Exception:
+                    pass
+            for c in self.ctx.comm():
+                for x in c.get("checks", []):
+                    rows.append((x[:5].strip(), f"{c['kind']} {c['name']}", x[5:].strip(), None))
+            for x in self.ctx.grpc().get("checks", []):
+                rows.append((x[:5].strip(), "gRPC", x[5:].strip(), None))
+            self.all_checks = rows
+            self.chk_vi.configure(values=["All VIs"] + sorted({r[1] for r in rows}))
+
+        def _fill_checks(self):
+            self.chk.delete(*self.chk.get_children())
+            q = self.chk_q.get().strip().lower()
+            vi = self.chk_vi.get()
+            n = Counter()
+            for i, (sev, where, text, _) in enumerate(self.all_checks):
+                if not self.sev.get(sev, tk.BooleanVar(value=True)).get():
+                    continue
+                if vi != "All VIs" and where != vi:
+                    continue
+                if q and q not in text.lower() and q not in where.lower():
+                    continue
+                n[sev] += 1
+                self.chk.insert("", "end", iid=str(i), values=(sev, where, text), tags=(sev.lower(),))
+            self.chk_count.configure(text="   ".join(f"{k}: {v}" for k, v in sorted(n.items())) or "nothing shown")
+
+        def _check_detail(self, _=None):
+            sel = self.chk.selection()
+            if not sel:
+                return
+            sev, where, text, _ = self.all_checks[int(sel[0])]
+            fix = ""
+            try:
+                import vi_docs
+                fix = vi_docs.fix_for(text)
+            except Exception:
+                pass
+            self.chk_detail.configure(state="normal")
+            self.chk_detail.delete("1.0", "end")
+            self.chk_detail.insert("1.0", f"{sev}  {where}\n{text}" + (f"\n\nSuggested fix: {fix}" if fix else ""))
+            self.chk_detail.configure(state="disabled")
+
+        def _check_jump(self, _=None):
+            sel = self.chk.selection()
+            if sel and self.all_checks[int(sel[0])][3]:
+                self._select_vi(self.all_checks[int(sel[0])][3])
+
+        # ---------------- open / save
+        def _open_json(self):
+            p = filedialog.askopenfilename(title="Open a VI Exporter export",
+                                           filetypes=[("VI Exporter export", "vi_export.json"), ("JSON", "*.json")])
+            if not p:
+                return
+            try:
+                import vi_docs
+                data, ctx = vi_docs.load(p)
+            except Exception as e:
+                messagebox.showerror(APP, f"Could not read {p}:\n{e}")
+                return
+            results = ctx.results
+            ctx.tree = tree_entries(results, ctx)
+            try:
+                ov = overview(ctx)
+            except Exception:
+                ov = data.get("overview", "")
+            self._logline(f"Opened {p}")
+            self._finish(results, ctx.errors, ctx.tree, ctx, ov, json_path=p)
 
         def _save(self):
             if not self.results and not self.errors:
-                messagebox.showinfo(APP, "Run first.")
+                messagebox.showinfo(APP, "Run an export or open one first.")
                 return
             folder = filedialog.askdirectory(title="Save vi_export.json and vi_summary.txt to")
             if folder:
                 save(self.results, self.errors, folder, self.ctx)
+                self.json_path = os.path.join(folder, "vi_export.json")
                 self.status.set(f"Saved to {folder}")
 
         def _copy(self):
             self.clipboard_clear()
             self.clipboard_append(self.text.get("1.0", "end-1c"))
-            self.status.set("Summary copied.")
+            self.status.set("Page copied.")
+
+        # ---------------- documentation
+        def _build_docs(self):
+            if not self.results:
+                messagebox.showinfo(APP, "Run an export or open one first.")
+                return
+            if not self.json_path:
+                folder = self.outdir.get().strip() or filedialog.askdirectory(title="Save the export to")
+                if not folder:
+                    return
+                save(self.results, self.errors, folder, self.ctx)
+                self.json_path = os.path.join(folder, "vi_export.json")
+            out = os.path.join(os.path.dirname(self.json_path), "docs")
+            self.status.set("Building documentation...")
+            self.docs_status.configure(text="Building...")
+            self.prog.start(12)
+
+            def work():
+                try:
+                    import vi_docs
+                    self.q.put(("docs", vi_docs.generate(self.json_path, out)))
+                except Exception:
+                    self.q.put(("fail", traceback.format_exc()))
+            threading.Thread(target=work, daemon=True).start()
+
+        def _docs_done(self, path):
+            self.prog.stop()
+            self.docs_path = path
+            self.docs_status.configure(text=f"Built: {path}")
+            self.status.set("Documentation built.")
+            self._logline(f"Documentation: {path}")
+            self.pages.delete(*self.pages.get_children())
+            for iid, name in (("overview", "Overview"), ("architecture", "Architecture"), ("flows", "Flows"),
+                              ("grpc", "gRPC"), ("issues", "Issues")):
+                self.pages.insert("", "end", iid=iid, text=name)
+            self.pages.insert("", "end", iid="vis", text="VIs", open=True)
+            for i, k in enumerate(self.results):
+                self.pages.insert("vis", "end", iid=f"vi-{i + 1}", text=self.results[k].get("name", ""))
+            self.nb.select(5)
+
+        def _open_docs(self, page):
+            if not self.docs_path or not os.path.isfile(self.docs_path):
+                messagebox.showinfo(APP, "Build the documentation first.")
+                return
+            if page == "vis":
+                return
+            target = self.docs_path
+            if page:                                   # Windows drops '#page' from file links: go via a stub
+                target = os.path.join(os.path.dirname(self.docs_path), "_open.html")
+                with open(target, "w", encoding="utf-8") as f:
+                    f.write(f'<!DOCTYPE html><meta charset="utf-8"><script>location.replace("index.html#{page}")</script>')
+            webbrowser.open("file:///" + target.replace("\\", "/"))
+
+        def _open_md(self):
+            md = os.path.join(os.path.dirname(self.docs_path), "docs.md") if self.docs_path else ""
+            if md and os.path.isfile(md):
+                os.startfile(md) if sys.platform == "win32" else webbrowser.open(md)
+            else:
+                messagebox.showinfo(APP, "Build the documentation first.")
+
+        def _open_docs_folder(self):
+            if self.docs_path:
+                d = os.path.dirname(self.docs_path)
+                os.startfile(d) if sys.platform == "win32" else webbrowser.open(d)
+            else:
+                messagebox.showinfo(APP, "Build the documentation first.")
+
+        def _about(self):
+            messagebox.showinfo(f"About {APP}", f"{APP}\n{CREDIT}  |  v{VERSION}\n\n"
+                                "Reads LabVIEW VI hierarchies through LabVIEW's VI Scripting and turns them into "
+                                "readable outlines, checks, a communication map, a gRPC map and documentation.\n\n"
+                                "Diagrams in the documentation use Mermaid (MIT licence), bundled for offline use.")
 
         def _close(self):
             self._remember()
@@ -2142,7 +4092,7 @@ def gui():
     App().mainloop()
 
 
-def headless(target, out):
+def headless(target, out, proto="", docs=False):
     hd = find_helpers()
     if not hd:
         sys.exit(f"LabVIEW helper VIs (VD_Objects.vi, VD_Wires.vi) not found in {app_dir()}")
@@ -2151,7 +4101,10 @@ def headless(target, out):
     roots = [r for r in roots if os.path.normcase(os.path.abspath(r)) not in mine]
     lv = LabVIEW(hd)
     results, errors, tree = walk(lv, roots, True, lambda p, n: print(f"VI {n}: {p}", flush=True))
-    ctx = Context(results, errors, roots, tree)
+    protos = find_protos(proto, roots)
+    for p in protos:
+        print(f".proto: {p}", flush=True)
+    ctx = Context(results, errors, roots, tree, load_protos(protos))
     print("\n" + overview(ctx))
     for rec in results.values():
         print("\n" + summarize(rec, ctx))
@@ -2160,11 +4113,25 @@ def headless(target, out):
     if out:
         save(results, errors, out, ctx)
         print(f"\nSaved to {out}")
+        if docs:
+            import vi_docs
+            print("Documentation:", vi_docs.generate(os.path.join(out, "vi_export.json"), os.path.join(out, "docs")))
 
 
 def main():
     if len(sys.argv) > 1:
-        headless(sys.argv[1], sys.argv[2] if len(sys.argv) > 2 else "")
+        import argparse
+        ap = argparse.ArgumentParser(prog="VI_Exporter", description=f"{APP} {VERSION} - {CREDIT}")
+        ap.add_argument("target", help="top-level VI or a folder of VIs")
+        ap.add_argument("out", nargs="?", default="", help="folder for vi_export.json and vi_summary.txt")
+        ap.add_argument("--proto", default="", help=".proto file or folder (default: search near the VI)")
+        ap.add_argument("--docs", action="store_true", help="also build the documentation (needs an output folder)")
+        a = ap.parse_args()
+        if a.proto and not os.path.exists(a.proto):
+            sys.exit(f".proto file or folder not found: {a.proto}")
+        if a.docs and not a.out:
+            sys.exit("--docs needs an output folder")
+        headless(a.target, a.out, a.proto, a.docs)
         return
     try:
         gui()

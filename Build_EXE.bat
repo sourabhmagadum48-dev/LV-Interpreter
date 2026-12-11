@@ -13,12 +13,14 @@ set "LOGO="
 if exist "logo.png" set "LOGO=--add-data logo.png;."
 
 %PY% -m PyInstaller --noconfirm --clean --onefile --windowed --name "VI_Exporter" ^
-  %LOGO% --hidden-import win32com.client --hidden-import pythoncom VI_Exporter.py || goto :fail
+  %LOGO% --add-data "vendor\mermaid.min.js;vendor" --add-data "vendor\MERMAID_LICENSE.txt;vendor" ^
+  --hidden-import win32com.client --hidden-import pythoncom --hidden-import vi_docs VI_Exporter.py || goto :fail
 
 copy /y "dist\VI_Exporter.exe" "VI_Exporter.exe" >nul
 echo.
 echo Done: VI_Exporter.exe is in this folder.
 echo Keep VD_Objects.vi and VD_Wires.vi in the SAME folder as VI_Exporter.exe.
+echo (The documentation's diagram library, vendor\mermaid.min.js, is built into the exe.)
 pause
 exit /b 0
 
